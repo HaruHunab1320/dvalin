@@ -12,13 +12,19 @@ fmt-check:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+deny:
+    cargo deny check
+
 test:
-    cargo test --workspace
+    cargo nextest run --workspace
 
 doctest:
     cargo test --workspace --doc
 
+boundary:
+    cargo nextest run -p dvalin-sim --test architecture_dag
+
 sim *args:
     cargo run -p dvalin-sim -- {{args}}
 
-check: fmt-check clippy test doctest
+check: fmt-check clippy deny test doctest boundary

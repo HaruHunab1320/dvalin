@@ -12,6 +12,10 @@ publish = false
 name = "dvalin-sim"
 path = "src/main.rs"
 
+[[test]]
+name = "architecture_dag"
+path = "../../tests/architecture_dag.rs"
+
 [dependencies]
 anyhow.workspace = true
 dvalin-cas.workspace = true
@@ -24,6 +28,9 @@ dvalin-server.workspace = true
 dvalin-store.workspace = true
 dvalin-workspace.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+cargo_metadata.workspace = true
 
 [lints]
 workspace = true
