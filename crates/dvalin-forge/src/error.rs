@@ -3,6 +3,9 @@
 use dvalin_core::DvalinError;
 use thiserror::Error;
 
+use crate::action_cache::ActionCacheError;
+use crate::sandbox::WorkerError;
+
 /// Canonical result alias for Forge target graph, pruning, caching, and worker operations.
 pub type Result<T> = std::result::Result<T, ForgeError>;
 
@@ -88,4 +91,12 @@ pub enum ForgeError {
     /// Propagated core domain, path, or Merkle tree error.
     #[error(transparent)]
     Core(#[from] DvalinError),
+
+    /// Action cache lookup, recording, or artifact hydration error.
+    #[error(transparent)]
+    ActionCache(#[from] ActionCacheError),
+
+    /// Sandbox execution or warm worker pool error.
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
 }
