@@ -4,6 +4,9 @@ use dvalin_core::DvalinError;
 use thiserror::Error;
 
 use crate::action_cache::ActionCacheError;
+use crate::bisect::BisectError;
+use crate::hooks::HookError;
+use crate::queue::QueueError;
 use crate::sandbox::WorkerError;
 
 /// Canonical result alias for Forge target graph, pruning, caching, and worker operations.
@@ -99,4 +102,28 @@ pub enum ForgeError {
     /// Sandbox execution or warm worker pool error.
     #[error(transparent)]
     Worker(#[from] WorkerError),
+
+    /// Automated bisection or compensating revert error.
+    #[error(transparent)]
+    Bisect(Box<BisectError>),
+
+    /// Optimistic land queue or batch execution error.
+    #[error(transparent)]
+    Queue(Box<QueueError>),
+
+    /// Agent integration hook dispatch or validation error.
+    #[error(transparent)]
+    Hook(#[from] HookError),
+}
+
+impl From<BisectError> for ForgeError {
+    fn from(err: BisectError) -> Self {
+        Self::Bisect(Box::new(err))
+    }
+}
+
+impl From<QueueError> for ForgeError {
+    fn from(err: QueueError) -> Self {
+        Self::Queue(Box::new(err))
+    }
 }
