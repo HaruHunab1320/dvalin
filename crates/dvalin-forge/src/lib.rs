@@ -24,3 +24,6 @@ pub use sandbox::{
 pub use worker::{
     BatchHandle, WarmWorkerPool, WorkerEvent, WorkerJob, WorkerJobResult, WorkerPoolConfig,
 };
+
+pub mod bisect;
+pub mod queue;
