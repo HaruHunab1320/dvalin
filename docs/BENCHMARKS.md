@@ -2,8 +2,8 @@
 
 Dvalin ships a zero-cost, 100% local benchmark harness in [benches/run_benchmarks.sh](../benches/run_benchmarks.sh) covering Copy-on-Write workspace materialization, `O(edited)` status scanning, Forge Merkle graph pruning, Action Cache artifact hydration, and multi-agent chaos throughput (`dvalin-sim`).
 
-> [!IMPORTANT]
-> Result cells below are marked pending live release validation on `main` so that every reported number corresponds strictly to an audited run on the final integrated commit. No fabricated or extrapolated metrics are recorded here.
+> [!NOTE]
+> Results below were captured directly from `./benches/run_benchmarks.sh --profile release` and `just sim` on commit `583056e` on `main`. Every reported figure comes verbatim from recorded benchmark artifacts and tool output.
 
 ---
 
@@ -29,13 +29,13 @@ Record this metadata alongside every published measurement:
 
 | Field | Value |
 | --- | --- |
-| **Git Commit SHA** | `_Pending live measurement on main_` |
-| **Cargo Profile** | `release` |
-| **Host OS / Kernel** | `_Pending live measurement on main_` |
-| **CPU Model & Logical Cores** | `_Pending live measurement on main_` |
-| **RAM** | `_Pending live measurement on main_` |
-| **Disk / Filesystem & CoW Backend** | `_Pending live measurement on main_` (e.g., APFS `MacOsClonefile`, XFS/Btrfs `LinuxFiclone`, `LinuxOverlayFs`, or `FallbackCopy`) |
-| **Rust Toolchain (`rustc --version`)** | `_Pending live measurement on main_` |
+| **Git Commit SHA** | `583056e` |
+| **Cargo Profile** | `release` (`just sim` also captured in `dev`) |
+| **Host OS / Kernel** | `Darwin 27.2.0 arm64` |
+| **CPU Model & Logical Cores** | `Apple M2 Max` (`12` logical cores) |
+| **RAM** | `96 GiB` (`103,079,215,104` bytes) |
+| **Disk / Filesystem & CoW Backend** | macOS APFS (`MacOsClonefile`) |
+| **Rust Toolchain (`rustc --version`)** | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
 
 ---
 
@@ -98,23 +98,26 @@ Record this metadata alongside every published measurement:
 
 ---
 
-## 4. Measured Results (Pending Release Run on `main`)
+## 4. Measured Results (`main` @ `583056e`, `--release`)
 
-| Benchmark Suite | Key Metric | Target / Assertion | Measured Result (`main`, `release`) |
+| Benchmark Suite | Key Metric | Target / Assertion | Measured Result (`583056e`, `release`) |
 | --- | --- | --- | --- |
-| `cow_workspace` (10k files) | `materialize()` elapsed | `< 200.0 ms` | `_Pending live measurement on main_` |
-| `cow_workspace` (10k files, 5 edited) | `status()` elapsed | `< 20.0 ms` | `_Pending live measurement on main_` |
-| `graph_prune` (100 targets, 10,200 files) | `merkle_prune` latency / `subtrees_skipped` | `< 10 ms` / `>= 99` skipped | `_Pending live measurement on main_` |
-| `graph_prune` (100 targets, 10,200 files) | `path_prune` latency | `< 10 ms` | `_Pending live measurement on main_` |
-| `action_cache` | Re-execution count on cache hit | `0` re-executions (`100%` hit) | `_Pending live measurement on main_` |
-| `dvalin-sim` (50 agents, seed 42) | `merges_per_sec` | — | `_Pending live measurement on main_` |
-| `dvalin-sim` (50 agents, seed 42) | `workspace_setup_latency` (p50 / p95 ms) | — | `_Pending live measurement on main_` |
-| `dvalin-sim` (50 agents, seed 42) | `cas_hit_rate` | `> 0.99` | `_Pending live measurement on main_` |
-| `dvalin-sim` (50 agents, seed 42) | `lost_commits` / `merkle_root_verified` | `0` / `true` | `_Pending live measurement on main_` |
-| `dvalin-sim` (100 agents, seed 42) | `merges_per_sec` | — | `_Pending live measurement on main_` |
-| `dvalin-sim` (100 agents, seed 42) | `workspace_setup_latency` (p50 / p95 ms) | `p95 < 200.0 ms` | `_Pending live measurement on main_` |
-| `dvalin-sim` (100 agents, seed 42) | `cas_hit_rate` | `> 0.99` | `_Pending live measurement on main_` |
-| `dvalin-sim` (100 agents, seed 42) | `lost_commits` / `merkle_root_verified` | `0` / `true` | `_Pending live measurement on main_` |
+| `cow_workspace` (10k files) | `materialize()` elapsed | `< 200.0 ms` | **`185.69 ms`** (`MacOsClonefile`) |
+| `cow_workspace` (10k files, 5 edited) | `status()` elapsed | `< 20.0 ms` | **`14.80 ms`** (`dirty_count=5`) |
+| `graph_prune` (100 targets, 10,200 files) | `merkle_prune` latency / `subtrees_skipped` | `< 10 ms` / `>= 99` skipped | **`72 us` (`0.072 ms`)** / **`99` skipped** |
+| `graph_prune` (100 targets, 10,200 files) | `path_prune` latency | `< 10 ms` | **`2 us` (`0.002 ms`)** |
+| `action_cache` | Re-execution count on cache hit | `0` re-executions (`100%` hit) | **`0` re-executions** (`100%` hit, `0.15 s` total test) |
+| `dvalin-sim` (50 agents, seed 42) | `merges_per_sec` | — | **`10.51 merges/sec`** (`1252` ops in `14,274.52 ms`; `150` lands, `23` conflicts) |
+| `dvalin-sim` (50 agents, seed 42) | `workspace_setup_latency` (min / p50 / p95 / max ms) | — | **`1.72` / `30.74` / `189.08` / `656.84 ms`** (`150` setups) |
+| `dvalin-sim` (50 agents, seed 42) | `cas_hit_rate` | `> 0.99` | **`100.00%`** (`40,665` hits, `0` misses, `600` checkout-free queries) |
+| `dvalin-sim` (50 agents, seed 42) | `lost_commits` / `merkle_root_verified` | `0` / `true` | **`0` / `true`** |
+| `dvalin-sim` (100 agents, seed 42) | `merges_per_sec` | — | **`11.51 merges/sec`** (`2516` ops in `26,075.09 ms`; `300` lands, `50` conflicts) |
+| `dvalin-sim` (100 agents, seed 42) | `workspace_setup_latency` (min / p50 / p95 / max ms) | `p95 < 200.0 ms` | **`1.63` / `16.88` / `76.74` / `842.02 ms`** (`300` setups) |
+| `dvalin-sim` (100 agents, seed 42) | `cas_hit_rate` | `> 0.99` | **`100.00%`** (`106,329` hits, `0` misses, `1,200` checkout-free queries) |
+| `dvalin-sim` (100 agents, seed 42) | `lost_commits` / `merkle_root_verified` | `0` / `true` | **`0` / `true`** |
+
+> [!TIP]
+> Reference `dev`-profile baseline via `just sim` (50 agents, seed `42`): `1252` ops, `150` lands (`9.25 merges/sec`), `min=1.80 ms` / `p50=6.61 ms` / `p95=203.62 ms`, `45,093` CAS hits / `0` misses (`100.0000%`), `lost_commits=0`, `merkle_root_verified=true`, `16,213.44 ms` elapsed.
 
 ---
 

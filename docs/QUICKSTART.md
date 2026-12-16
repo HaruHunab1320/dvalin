@@ -233,6 +233,33 @@ Useful thresholds for automated regression checks:
 
 ---
 
+## 8. Check Prometheus `/metrics`, Hot SQLite Backup/Restore & CAS GC
+
+Scrape server metrics (`GET /metrics`) and run online operations commands locally against `/tmp/dvalin-quickstart/server/data`:
+
+```sh
+curl --cacert /tmp/dvalin-quickstart/server/dvalind.crt.pem \
+  https://127.0.0.1:8443/metrics
+
+dvalind backup \
+  --data-dir /tmp/dvalin-quickstart/server/data \
+  --out /tmp/dvalin-quickstart/server/meta.backup.db \
+  --json
+
+dvalind gc \
+  --data-dir /tmp/dvalin-quickstart/server/data \
+  --cache-dir /tmp/dvalin-quickstart/client/.dvalin/cache \
+  --dry-run \
+  --json
+
+dvalind restore \
+  --backup /tmp/dvalin-quickstart/server/meta.backup.db \
+  --data-dir /tmp/dvalin-quickstart/server/data \
+  --json
+```
+
+---
+
 ## Clean Up
 
 ```sh
