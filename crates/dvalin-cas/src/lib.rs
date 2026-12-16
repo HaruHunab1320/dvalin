@@ -1,11 +1,26 @@
-//! Content-addressed BLAKE3 + zstd object storage engine for Dvalin.
+//! Content-addressed `BLAKE3` + `zstd` object storage engine for Dvalin.
+//!
+//! # Examples
+//!
+//! ```
+//! use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
+//! use dvalin_core::CasStore;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let dir = tempfile::tempdir()?;
+//! let cas = LocalNvmeCas::new(LocalCasConfig::new(dir.path()))?;
+//! let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+//! rt.block_on(async {
+//!     let id = cas.put_blob(b"hello dvalin").await?;
+//!     assert_eq!(cas.get_blob(&id).await?, b"hello dvalin");
+//!     Ok::<(), Box<dyn std::error::Error>>(())
+//! })?;
+//! # Ok(())
+//! # }
+//! ```
 
-use thiserror::Error;
+pub mod error;
+pub mod local;
 
-/// Errors returned by the local or tiered content-addressed store.
-#[derive(Debug, Error)]
-pub enum CasError {
-    /// Requested object was not found.
-    #[error("object not found")]
-    NotFound,
-}
+pub use error::{CasError, Result};
+pub use local::{CasCacheStats, LocalCasConfig, LocalNvmeCas};
