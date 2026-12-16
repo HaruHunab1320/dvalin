@@ -1,0 +1,27 @@
+[package]
+name = "dvalin-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dvalin-core = { path = "../crates/dvalin-core" }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "fuzz_canonical_path"
+path = "fuzz_targets/fuzz_canonical_path.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_tree_decode"
+path = "fuzz_targets/fuzz_tree_decode.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_merge_lines"
+path = "fuzz_targets/fuzz_merge_lines.rs"
+doc = false

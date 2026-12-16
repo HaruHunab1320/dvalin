@@ -10,6 +10,7 @@ pub mod diff;
 pub mod error;
 pub mod hash;
 pub mod id;
+pub mod merge;
 pub mod merkle;
 pub mod path;
 pub mod traits;
@@ -30,6 +31,10 @@ pub use hash::{
     ChangesetId, ObjectId, TREE_DOMAIN_PREFIX, TreeId,
 };
 pub use id::{ActorId, RefName, RepoId, WalSeq, WorkspaceId};
+pub use merge::{
+    BlobLookup, LineConflictHunk, TextMergeOutcome, TreeMergeConflict, TreeMergeConflictKind,
+    TreeMergeOutcome, is_binary, merge_text_3way, merge_trees,
+};
 pub use merkle::{LeafEntry, LeafKind, MerkleTreeSnapshot, build_merkle_tree};
 pub use path::{
     CanonicalPath, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, validate_segment, validate_symlink_target,
