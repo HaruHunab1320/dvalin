@@ -19,8 +19,18 @@
 //! # }
 //! ```
 
+pub mod cold;
 pub mod error;
 pub mod local;
+pub mod stream;
 
+pub use cold::{
+    ColdWritePolicy, FsColdStore, MemoryColdStore, S3ColdStore, S3ColdStoreConfig, SignedS3Headers,
+    TieredCas, TieredCasConfig,
+};
 pub use error::{CasError, Result};
 pub use local::{CasCacheStats, LocalCasConfig, LocalNvmeCas};
+pub use stream::{
+    DEFAULT_CHUNK_SIZE, ObjectChunk, StreamReadMode, StreamingBlobReader, StreamingBlobWriter,
+    negotiate_missing,
+};

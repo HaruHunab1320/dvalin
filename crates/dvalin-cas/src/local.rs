@@ -258,6 +258,22 @@ impl LocalNvmeCas {
         .await
     }
 
+    pub(crate) async fn finish_and_persist_encoder(
+        &self,
+        id: &ObjectId,
+        encoder: zstd::Encoder<'static, NamedTempFile>,
+    ) -> Result<()> {
+        let id = *id;
+        let target_path = self.shard_path(&id);
+        run_blocking(move || {
+            let tmp_file = encoder
+                .finish()
+                .map_err(|err| CasError::Compression(err.to_string()))?;
+            persist_temp_file_sync(&id, tmp_file, &target_path)
+        })
+        .await
+    }
+
     fn cache_get(&self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
         let mut state = self
             .inner
@@ -440,7 +456,7 @@ fn shard_path_for(root_dir: &Path, id: &ObjectId) -> PathBuf {
         .join(format!("{hex}.zst"))
 }
 
-fn not_found_error(id: &ObjectId) -> CasError {
+pub(crate) fn not_found_error(id: &ObjectId) -> CasError {
     let (entity, key) = match id {
         ObjectId::Blob(blob_id) => ("blob", blob_id.to_hex()),
         ObjectId::Tree(tree_id) => ("tree", tree_id.to_hex()),
@@ -623,7 +639,7 @@ fn verify_compressed_reader_sync<R: Read>(expected: &ObjectId, reader: R) -> Res
     Ok(())
 }
 
-fn map_zstd_stream_err(expected: &ObjectId, err: &io::Error) -> CasError {
+pub(crate) fn map_zstd_stream_err(expected: &ObjectId, err: &io::Error) -> CasError {
     if err.kind() == io::ErrorKind::OutOfMemory {
         CasError::Decompression(err.to_string())
     } else {
