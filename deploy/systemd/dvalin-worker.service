@@ -1,0 +1,55 @@
+[Unit]
+Description=Dvalin Warm Copy-on-Write Forge Worker Daemon
+Documentation=file:///usr/share/doc/dvalin/ONPREM-OPS.md
+After=network-online.target local-fs.target dvalind.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dvalin
+Group=dvalin
+WorkingDirectory=/var/lib/dvalin
+StateDirectory=dvalin
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/dvalin-worker \
+    --cas-dir /var/lib/dvalin/cas \
+    --cache-dir /var/lib/dvalin/cache \
+    --workspaces-dir /var/lib/dvalin/workspaces \
+    --concurrency 8
+
+# cgroups v2 delegation so sandboxed build/test workers can enforce per-action limits
+Delegate=yes
+CPUQuota=800%
+MemoryMax=32G
+TasksMax=4096
+
+# Graceful shutdown & restart policy
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=60s
+KillSignal=SIGINT
+
+LimitNOFILE=65536
+LimitCORE=0
+
+# Systemd sandboxing & privilege hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/var/lib/dvalin
+
+[Install]
+WantedBy=multi-user.target

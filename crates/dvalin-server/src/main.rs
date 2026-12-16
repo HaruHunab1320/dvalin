@@ -5,6 +5,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -12,11 +13,13 @@ use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
 use dvalin_core::{ActorId, CanonicalPath, CapabilityScope, Permission, RepoId};
 use dvalin_proto::v1::Ed25519PublicKey;
 use dvalin_server::{
-    AuthVerifier, Ed25519Keypair, ServerState, current_epoch_ms, encode_bearer_token,
-    generate_keypair, generate_self_signed_tls, load_rustls_server_config, mint_scoped_token,
-    serve_listener,
+    AuthVerifier, Ed25519Keypair, GcPolicyConfig, ServerState, current_epoch_ms,
+    encode_bearer_token, generate_keypair, generate_self_signed_tls, load_rustls_server_config,
+    mint_scoped_token, run_online_gc, serve_listener,
 };
-use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
+use dvalin_store::{
+    SqliteMetadataStore, SqliteStoreConfig, backup_sqlite_path, restore_sqlite_backup,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -102,6 +105,54 @@ enum Commands {
         /// Output PEM path for the private key.
         #[arg(long, default_value = "dvalind.key.pem")]
         key_out: PathBuf,
+    },
+    /// Take a verified hot online SQLite WAL snapshot backup from `data-dir/meta.db`.
+    Backup {
+        /// State directory containing `meta.db`.
+        #[arg(long, default_value = ".dvalind")]
+        data_dir: PathBuf,
+        /// Destination path for the verified SQLite backup file.
+        #[arg(long)]
+        out: PathBuf,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and atomically restore `data-dir/meta.db` from a SQLite backup file.
+    Restore {
+        /// Source SQLite backup file path.
+        #[arg(long)]
+        backup: PathBuf,
+        /// State directory where `meta.db` will be restored.
+        #[arg(long, default_value = ".dvalind")]
+        data_dir: PathBuf,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run online mark-and-sweep CAS garbage collection across active repos and Action Cache.
+    Gc {
+        /// State directory containing `cas/` and `meta.db`.
+        #[arg(long, default_value = ".dvalind")]
+        data_dir: PathBuf,
+        /// Optional Forge Action Cache directory (`<cache-dir>/actions/**/**/*.json`) to pin.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Minimum age grace window in seconds protecting recent concurrent writes.
+        #[arg(long, default_value_t = 3600)]
+        min_age_secs: u64,
+        /// Number of recent changesets in the SQLite WAL to unconditionally preserve.
+        #[arg(long, default_value_t = 64)]
+        wal_window: u64,
+        /// Report eligible deletions without removing CAS files or evicting hot cache.
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional explicit repository IDs (defaults to auto-discovering all repositories).
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -336,6 +387,83 @@ fn run_tls_init(hosts: &[String], cert_out: &Path, key_out: &Path) -> Result<()>
     Ok(())
 }
 
+async fn run_backup(data_dir: &Path, out: &Path, json_out: bool) -> Result<()> {
+    let db_path = data_dir.join("meta.db");
+    let report = backup_sqlite_path(&db_path, out)
+        .await
+        .with_context(|| format!("hot backup failed for `{}`", db_path.display()))?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "backup written to `{}` ({} bytes, schema_version={}, integrity_ok={})",
+            report.backup_path.display(),
+            report.bytes,
+            report.schema_version,
+            report.integrity_ok
+        );
+    }
+    Ok(())
+}
+
+async fn run_restore(backup: &Path, data_dir: &Path, json_out: bool) -> Result<()> {
+    let db_path = data_dir.join("meta.db");
+    let report = restore_sqlite_backup(backup, &db_path)
+        .await
+        .with_context(|| format!("restore failed from `{}`", backup.display()))?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "restored `{}` from `{}` (schema_version={}, integrity_ok={})",
+            report.target_path.display(),
+            report.backup_path.display(),
+            report.schema_version,
+            report.integrity_ok
+        );
+    }
+    Ok(())
+}
+
+async fn run_gc(
+    data_dir: &Path,
+    cache_dir: Option<PathBuf>,
+    min_age_secs: u64,
+    wal_window: u64,
+    dry_run: bool,
+    raw_repos: &[String],
+    json_out: bool,
+) -> Result<()> {
+    let cas = LocalNvmeCas::new(LocalCasConfig::new(data_dir.join("cas")))?;
+    let store = SqliteMetadataStore::open(SqliteStoreConfig::new(data_dir.join("meta.db"))).await?;
+    let repos: Vec<RepoId> = raw_repos
+        .iter()
+        .map(|raw| RepoId::parse(raw))
+        .collect::<std::result::Result<_, _>>()?;
+    let policy = GcPolicyConfig::new(
+        wal_window,
+        Duration::from_secs(min_age_secs),
+        dry_run,
+        cache_dir,
+    );
+
+    let report = run_online_gc(&cas, &store, &repos, &policy).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "gc complete (dry_run={}, reachable={}, scanned={}, deleted={}, reclaimed_bytes={}, skipped_recent={})",
+            report.dry_run,
+            report.reachable_objects,
+            report.scanned_objects,
+            report.deleted_objects,
+            report.reclaimed_bytes,
+            report.skipped_recent_objects
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -387,5 +515,35 @@ async fn main() -> Result<()> {
             cert_out,
             key_out,
         }) => run_tls_init(&hosts, &cert_out, &key_out),
+        Some(Commands::Backup {
+            data_dir,
+            out,
+            json,
+        }) => run_backup(&data_dir, &out, json).await,
+        Some(Commands::Restore {
+            backup,
+            data_dir,
+            json,
+        }) => run_restore(&backup, &data_dir, json).await,
+        Some(Commands::Gc {
+            data_dir,
+            cache_dir,
+            min_age_secs,
+            wal_window,
+            dry_run,
+            repos,
+            json,
+        }) => {
+            run_gc(
+                &data_dir,
+                cache_dir,
+                min_age_secs,
+                wal_window,
+                dry_run,
+                &repos,
+                json,
+            )
+            .await
+        }
     }
 }

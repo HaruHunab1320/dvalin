@@ -44,6 +44,7 @@ pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod error;
+pub mod ops;
 pub mod tls;
 pub mod transport;
 pub mod vcs;
@@ -58,6 +59,10 @@ pub use auth::{
     generate_keypair, mint_capability_token, mint_scoped_token,
 };
 pub use error::ServerError;
+pub use ops::{
+    GcPolicyConfig, ServerMetrics, collect_reachable_roots, collect_reachable_roots_for_repos,
+    run_online_gc,
+};
 pub use tls::{
     TlsPemBundle, ensure_rustls_provider, generate_self_signed_tls, load_rustls_server_config,
 };

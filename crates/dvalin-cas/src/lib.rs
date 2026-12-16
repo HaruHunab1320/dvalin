@@ -21,6 +21,7 @@
 
 pub mod cold;
 pub mod error;
+pub mod gc;
 pub mod local;
 pub mod stream;
 
@@ -29,6 +30,7 @@ pub use cold::{
     TieredCas, TieredCasConfig,
 };
 pub use error::{CasError, Result};
+pub use gc::{GcConfig, GcReport, GcRoots, collect_garbage};
 pub use local::{CasCacheStats, LocalCasConfig, LocalNvmeCas};
 pub use stream::{
     DEFAULT_CHUNK_SIZE, ObjectChunk, StreamReadMode, StreamingBlobReader, StreamingBlobWriter,

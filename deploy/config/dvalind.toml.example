@@ -1,0 +1,22 @@
+# Example configuration for dvalind (single-box on-premises deployment).
+# Copy to /etc/dvalin/dvalind.toml and restrict permissions to 0640 (owner root:dvalin or dvalin:dvalin).
+
+# Socket address for HTTP/2 + rustls control plane and Prometheus /metrics.
+# Bind to loopback (127.0.0.1:8443) behind a local reverse proxy, or LAN IP (0.0.0.0:8443).
+listen = "0.0.0.0:8443"
+
+# Root state directory containing cas/ (NVMe sharded BLAKE3+zstd store) and meta.db (SQLite WAL).
+data_dir = "/var/lib/dvalin"
+
+# PEM-encoded X.509 certificate and private key for rustls TLS.
+tls_cert = "/etc/dvalin/tls/dvalind.crt.pem"
+tls_key = "/etc/dvalin/tls/dvalind.key.pem"
+
+# Keep false in production; true disables TLS for loopback-only local debugging.
+insecure_http = false
+
+# Trusted Ed25519 issuer public keys (64-char hex strings or paths to hex/keypair JSON files).
+# Keep only the public key hex readable by dvalind; store issuer secret keys offline or root-only.
+issuer_keys = [
+  "/etc/dvalin/keys/issuer.pub.hex",
+]

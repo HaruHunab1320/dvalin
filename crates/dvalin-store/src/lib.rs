@@ -27,10 +27,15 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod backup;
 pub mod error;
 pub mod migrations;
 pub mod sqlite;
 
+pub use backup::{
+    BackupReport, RestoreReport, backup_sqlite_hot, backup_sqlite_path, list_repos_at_path,
+    restore_sqlite_backup, verify_backup,
+};
 pub use error::StoreError;
 pub use migrations::{LATEST_SCHEMA_VERSION, run_migrations, schema_version};
 pub use sqlite::{SqliteMetadataStore, SqliteStoreConfig};

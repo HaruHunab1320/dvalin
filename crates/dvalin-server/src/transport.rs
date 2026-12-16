@@ -8,21 +8,23 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
-use axum::http::header::AUTHORIZATION;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Json;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use dvalin_cas::DEFAULT_CHUNK_SIZE;
 use dvalin_core::{
-    ActorId, BlobId, CanonicalPath, CasStore, MetadataStore, ObjectId, Permission, RepoId, Tree,
-    TreeId,
+    ActorId, BlobId, CanonicalPath, CasStore, DvalinError, MetadataStore, ObjectId, Permission,
+    RepoId, Tree, TreeId,
 };
 use dvalin_proto::PROTOCOL_VERSION;
 use dvalin_proto::v1::{
-    CasStreamFrame, GetBatchRequest, HasManyRequest, HasManyResponse, ObjectEncoding,
-    PutBatchResponse, SignedCapabilityToken,
+    CasStreamFrame, CommitRequest, CommitResponse, GetBatchRequest, HasManyRequest,
+    HasManyResponse, LandRequest, LandResponse, MergeRequest, MergeResponse, ObjectEncoding,
+    PutBatchResponse, RebaseRequest, SignedCapabilityToken,
 };
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -37,6 +39,7 @@ use tower::ServiceExt as _;
 use crate::audit::{record_audit_best_effort, record_audit_event};
 use crate::auth::{AuthVerifier, extract_bearer_from_header};
 use crate::error::{ApiJson, ServerError};
+use crate::ops::ServerMetrics;
 
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -49,12 +52,15 @@ pub struct ServerState {
     pub store: Arc<dyn MetadataStore>,
     /// `Ed25519` capability token verifier.
     pub auth: Arc<AuthVerifier>,
+    /// Lock-free operational counters and gauges exposed on `GET /metrics`.
+    pub metrics: Arc<ServerMetrics>,
 }
 
 impl fmt::Debug for ServerState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerState")
             .field("auth", &self.auth)
+            .field("metrics", &self.metrics)
             .finish_non_exhaustive()
     }
 }
@@ -67,7 +73,19 @@ impl ServerState {
         store: Arc<dyn MetadataStore>,
         auth: Arc<AuthVerifier>,
     ) -> Self {
-        Self { cas, store, auth }
+        Self {
+            cas,
+            store,
+            auth,
+            metrics: Arc::new(ServerMetrics::new()),
+        }
+    }
+
+    /// Overrides the shared [`ServerMetrics`] registry attached to this [`ServerState`].
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     pub(crate) async fn authorize(
@@ -201,6 +219,23 @@ async fn health_handler() -> (StatusCode, Json<HealthResponse>) {
     )
 }
 
+async fn metrics_handler(State(state): State<ServerState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        state.metrics.render_prometheus(),
+    )
+}
+
+async fn track_http_metrics(
+    State(state): State<ServerState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    state.metrics.inc_http_requests();
+    next.run(req).await
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct PutBatchQuery {
     repo: Option<String>,
@@ -248,6 +283,13 @@ pub(crate) async fn cas_has_many_handler(
             missing.push(*id);
         }
     }
+
+    state
+        .metrics
+        .add_cas_hits(u64::try_from(present.len()).unwrap_or(u64::MAX));
+    state
+        .metrics
+        .add_cas_misses(u64::try_from(missing.len()).unwrap_or(u64::MAX));
 
     record_audit_event(
         &*state.store,
@@ -538,11 +580,30 @@ pub(crate) async fn cas_get_batch_handler(
             continue;
         }
         let payload = match id {
-            ObjectId::Blob(blob_id) => state.cas.get_blob(blob_id).await?,
-            ObjectId::Tree(tree_id) => {
-                let tree = state.cas.get_tree(tree_id).await?;
-                tree.canonical_bytes()?
-            }
+            ObjectId::Blob(blob_id) => match state.cas.get_blob(blob_id).await {
+                Ok(bytes) => {
+                    state.metrics.add_cas_hits(1);
+                    bytes
+                }
+                Err(err) => {
+                    if matches!(err, DvalinError::NotFound { .. }) {
+                        state.metrics.add_cas_misses(1);
+                    }
+                    return Err(ServerError::from(err));
+                }
+            },
+            ObjectId::Tree(tree_id) => match state.cas.get_tree(tree_id).await {
+                Ok(tree) => {
+                    state.metrics.add_cas_hits(1);
+                    tree.canonical_bytes()?
+                }
+                Err(err) => {
+                    if matches!(err, DvalinError::NotFound { .. }) {
+                        state.metrics.add_cas_misses(1);
+                    }
+                    return Err(ServerError::from(err));
+                }
+            },
         };
         let uncompressed_size = u64::try_from(payload.len())
             .map_err(|_| ServerError::Internal("object size exceeds u64::MAX".to_owned()))?;
@@ -585,10 +646,94 @@ pub(crate) async fn cas_get_batch_handler(
     Ok(Json(frames))
 }
 
+async fn vcs_commit_metrics_handler(
+    State(state): State<ServerState>,
+    token: VerifiedToken,
+    req: ApiJson<CommitRequest>,
+) -> Result<Json<CommitResponse>, ServerError> {
+    match crate::api::vcs_commit_handler(State(state.clone()), token, req).await {
+        Ok(resp) => {
+            state.metrics.inc_vcs_commits();
+            Ok(resp)
+        }
+        Err(err) => {
+            if matches!(err, ServerError::Conflict { .. }) {
+                state.metrics.inc_vcs_conflicts();
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn vcs_merge_metrics_handler(
+    State(state): State<ServerState>,
+    token: VerifiedToken,
+    req: ApiJson<MergeRequest>,
+) -> Result<Json<MergeResponse>, ServerError> {
+    match crate::api::vcs_merge_handler(State(state.clone()), token, req).await {
+        Ok(Json(resp)) => {
+            if matches!(resp, MergeResponse::Conflicts { .. }) {
+                state.metrics.inc_vcs_conflicts();
+            }
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            if matches!(err, ServerError::Conflict { .. }) {
+                state.metrics.inc_vcs_conflicts();
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn vcs_rebase_metrics_handler(
+    State(state): State<ServerState>,
+    token: VerifiedToken,
+    req: ApiJson<RebaseRequest>,
+) -> Result<Json<MergeResponse>, ServerError> {
+    match crate::api::vcs_rebase_handler(State(state.clone()), token, req).await {
+        Ok(Json(resp)) => {
+            if matches!(resp, MergeResponse::Conflicts { .. }) {
+                state.metrics.inc_vcs_conflicts();
+            }
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            if matches!(err, ServerError::Conflict { .. }) {
+                state.metrics.inc_vcs_conflicts();
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn vcs_land_metrics_handler(
+    State(state): State<ServerState>,
+    token: VerifiedToken,
+    req: ApiJson<LandRequest>,
+) -> Result<Json<LandResponse>, ServerError> {
+    match crate::api::vcs_land_handler(State(state.clone()), token, req).await {
+        Ok(Json(resp)) => {
+            match &resp {
+                LandResponse::Landed { .. } => state.metrics.inc_vcs_lands(),
+                LandResponse::Conflicts { .. } => state.metrics.inc_vcs_conflicts(),
+            }
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            if matches!(err, ServerError::Conflict { .. }) {
+                state.metrics.inc_vcs_conflicts();
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Builds the `axum::Router` for all `v1` control-plane endpoints.
 pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/v1/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/v1/cas/has-many", post(cas_has_many_handler))
         .route("/v1/cas/put-batch", post(cas_put_batch_handler))
         .route("/v1/cas/get-batch", post(cas_get_batch_handler))
@@ -597,10 +742,10 @@ pub fn build_router(state: ServerState) -> Router {
             "/v1/changesets/{repo}/{changeset_id}",
             get(crate::api::get_changeset_handler),
         )
-        .route("/v1/vcs/commit", post(crate::api::vcs_commit_handler))
-        .route("/v1/vcs/merge", post(crate::api::vcs_merge_handler))
-        .route("/v1/vcs/rebase", post(crate::api::vcs_rebase_handler))
-        .route("/v1/vcs/land", post(crate::api::vcs_land_handler))
+        .route("/v1/vcs/commit", post(vcs_commit_metrics_handler))
+        .route("/v1/vcs/merge", post(vcs_merge_metrics_handler))
+        .route("/v1/vcs/rebase", post(vcs_rebase_metrics_handler))
+        .route("/v1/vcs/land", post(vcs_land_metrics_handler))
         .route("/v1/query/read", post(crate::api::query_read_handler))
         .route("/v1/query/tree", post(crate::api::query_tree_handler))
         .route("/v1/query/diff", post(crate::api::query_diff_handler))
@@ -610,6 +755,10 @@ pub fn build_router(state: ServerState) -> Router {
             "/v1/query/affected",
             post(crate::api::query_affected_handler),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            track_http_metrics,
+        ))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
