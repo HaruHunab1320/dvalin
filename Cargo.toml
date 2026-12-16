@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/dvalin-core",
+  "crates/dvalin-proto",
+  "crates/dvalin-cas",
+  "crates/dvalin-store",
+  "crates/dvalin-workspace",
+  "crates/dvalin-server",
+  "crates/dvalin-cli",
+  "crates/dvalin-forge",
+  "crates/dvalin-git-bridge",
+  "crates/dvalin-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+authors = ["Dvalin Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+dvalin-core = { path = "crates/dvalin-core" }
+dvalin-proto = { path = "crates/dvalin-proto" }
+dvalin-cas = { path = "crates/dvalin-cas" }
+dvalin-store = { path = "crates/dvalin-store" }
+dvalin-workspace = { path = "crates/dvalin-workspace" }
+dvalin-server = { path = "crates/dvalin-server" }
+dvalin-cli = { path = "crates/dvalin-cli" }
+dvalin-forge = { path = "crates/dvalin-forge" }
+dvalin-git-bridge = { path = "crates/dvalin-git-bridge" }
+dvalin-sim = { path = "crates/dvalin-sim" }
+
+# Pure-Rust crypto, compression, runtime, serialization, and testing
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+blake3 = "1.8.9"
+bytes = "1.12.2"
+cargo_metadata = "0.23.1"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast", "std", "zeroize"] }
+hex = "0.4.3"
+proptest = "1.12.0"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+zstd = "0.14.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

@@ -1,0 +1,8 @@
+/target
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+.env
+fuzz/artifacts
+fuzz/corpus

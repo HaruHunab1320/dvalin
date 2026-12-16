@@ -1,0 +1,24 @@
+[package]
+name = "dvalin-cli"
+description = "Human and agent-friendly CLI client (dvalin) for Dvalin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "dvalin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+dvalin-cas.workspace = true
+dvalin-core.workspace = true
+dvalin-proto.workspace = true
+dvalin-workspace.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

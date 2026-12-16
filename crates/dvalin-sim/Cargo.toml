@@ -1,0 +1,29 @@
+[package]
+name = "dvalin-sim"
+description = "Local zero-cost multi-agent chaos and load simulator for Dvalin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "dvalin-sim"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+dvalin-cas.workspace = true
+dvalin-cli.workspace = true
+dvalin-core.workspace = true
+dvalin-forge.workspace = true
+dvalin-git-bridge.workspace = true
+dvalin-proto.workspace = true
+dvalin-server.workspace = true
+dvalin-store.workspace = true
+dvalin-workspace.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

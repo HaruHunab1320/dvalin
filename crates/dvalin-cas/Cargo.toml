@@ -1,0 +1,16 @@
+[package]
+name = "dvalin-cas"
+description = "Local NVMe sharded BLAKE3 + zstd CAS, LRU cache, streaming, and cold tiering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dvalin-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

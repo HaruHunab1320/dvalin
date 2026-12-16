@@ -1,0 +1,20 @@
+[package]
+name = "dvalin-proto"
+description = "Versioned RPC, streaming, capability token, and CLI JSON/NDJSON schemas for Dvalin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dvalin-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

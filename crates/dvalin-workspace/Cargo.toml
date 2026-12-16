@@ -1,0 +1,16 @@
+[package]
+name = "dvalin-workspace"
+description = "Cross-platform CoW workspace materializer and O(edited) dirty scanner for Dvalin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dvalin-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

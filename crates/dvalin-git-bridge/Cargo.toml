@@ -1,0 +1,18 @@
+[package]
+name = "dvalin-git-bridge"
+description = "Bidirectional Git importer and async mirror exporter for Dvalin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dvalin-cas.workspace = true
+dvalin-core.workspace = true
+dvalin-store.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

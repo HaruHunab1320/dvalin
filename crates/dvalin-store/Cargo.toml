@@ -1,0 +1,16 @@
+[package]
+name = "dvalin-store"
+description = "Embedded SQLite WAL MetadataStore, changeset WAL, optimistic CAS refs, and audit log"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dvalin-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

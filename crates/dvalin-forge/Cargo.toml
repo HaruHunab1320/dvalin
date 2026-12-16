@@ -1,0 +1,20 @@
+[package]
+name = "dvalin-forge"
+description = "VCS-native CI engine (The Forge): target pruner, Merkle Action Cache, workers, and bisect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dvalin-cas.workspace = true
+dvalin-core.workspace = true
+dvalin-proto.workspace = true
+dvalin-store.workspace = true
+dvalin-workspace.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
