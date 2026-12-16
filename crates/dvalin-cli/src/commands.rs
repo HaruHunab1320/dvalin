@@ -1454,6 +1454,10 @@ async fn refresh_workspace_after_commit(
         } else {
             Some(handle.root_path.clone())
         };
+    let existing_sparse = ctx
+        .load_workspace_meta(workspace_id)
+        .map(|meta| meta.sparse_prefixes)
+        .unwrap_or_else(|_| ctx.config.sparse_prefixes.clone());
     provider.destroy(workspace_id).await?;
     let _refreshed = provider
         .materialize(
@@ -1463,7 +1467,7 @@ async fn refresh_workspace_after_commit(
                 owner: actor.clone(),
                 changeset: changeset.id,
                 root_tree: changeset.tree,
-                sparse_prefixes: ctx.config.sparse_prefixes.clone(),
+                sparse_prefixes: existing_sparse.clone(),
                 destination_hint: dest_hint,
             },
             cas,
@@ -1479,6 +1483,7 @@ async fn refresh_workspace_after_commit(
     updated_cfg.workspace_id = Some(workspace_id.clone());
     updated_cfg.base_changeset = Some(changeset.id);
     updated_cfg.root_tree = Some(changeset.tree);
+    updated_cfg.sparse_prefixes = existing_sparse;
     updated_cfg.save(&ctx.config_path)
 }
 
@@ -1568,7 +1573,12 @@ struct SyncParams {
 }
 
 impl SyncParams {
-    fn resolve(cwd: &Path, ctx: &WorkspaceContext, args: &SyncArgs) -> Result<Self> {
+    fn resolve(
+        cwd: &Path,
+        ctx: &WorkspaceContext,
+        args: &SyncArgs,
+        existing_meta: Option<&PersistedWorkspaceMeta>,
+    ) -> Result<Self> {
         let repo = resolve_repo(args.repo.as_deref(), &ctx.config)?;
         let actor = resolve_actor(args.actor.as_deref(), &ctx.config)?;
         let target_ref = match &args.ref_name {
@@ -1586,7 +1596,10 @@ impl SyncParams {
             ctx.config.workspace_id.as_ref(),
         )?;
         let sparse_prefixes = if args.sparse.is_empty() {
-            ctx.config.sparse_prefixes.clone()
+            existing_meta.map_or_else(
+                || ctx.config.sparse_prefixes.clone(),
+                |meta| meta.sparse_prefixes.clone(),
+            )
         } else {
             parse_canonical_paths(&args.sparse)?
         };
@@ -1607,21 +1620,26 @@ async fn cmd_sync(
     events: &mut Vec<NdjsonEvent>,
 ) -> Result<SuccessOutcome> {
     let ctx = WorkspaceContext::load(cwd)?;
-    let params = SyncParams::resolve(cwd, &ctx, args)?;
+    let requested_ws_id = resolve_workspace_id(
+        args.workspace_id.as_deref(),
+        cwd,
+        &ctx.root_dir,
+        ctx.config.workspace_id.as_ref(),
+    )?;
+    let existing_meta = if ctx.workspace_exists(&requested_ws_id) {
+        Some(ctx.load_workspace_meta(&requested_ws_id)?)
+    } else {
+        None
+    };
+    let params = SyncParams::resolve(cwd, &ctx, args, existing_meta.as_ref())?;
     let client = build_client(cli, Some(&ctx.config))?;
     let head = resolve_ref_head(&client, &params.repo, &params.target_ref).await?;
     let cas = ctx.open_cas()?;
     let provider = ctx.open_workspace_provider();
 
-    let existing_meta = if ctx.workspace_exists(&params.workspace_id) {
-        Some(ctx.load_workspace_meta(&params.workspace_id)?)
-    } else {
-        None
-    };
-
     if let Some(meta) = &existing_meta
         && meta.base_changeset == head
-        && params.sparse_prefixes == ctx.config.sparse_prefixes
+        && params.sparse_prefixes == meta.sparse_prefixes
     {
         return Ok(build_up_to_date_sync_outcome(
             params.repo,
@@ -2384,6 +2402,8 @@ struct PersistedWorkspaceMeta {
     root_tree: TreeId,
     backend: WorkspaceBackendKind,
     root_path: PathBuf,
+    #[serde(default)]
+    sparse_prefixes: Vec<CanonicalPath>,
 }
 
 impl PersistedWorkspaceMeta {

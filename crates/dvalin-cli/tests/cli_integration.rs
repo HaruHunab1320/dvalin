@@ -2210,3 +2210,174 @@ async fn verify_binary_exit_codes(
     assert_eq!(invalid_out.status.code(), Some(2));
     Ok(())
 }
+
+#[tokio::test]
+async fn sync_preserves_full_workspace_after_sparse_secondary_checkout() -> TestResult {
+    let (server_url, server_state, _server_dir) = start_mock_server().await?;
+    let work_dir = tempfile::tempdir()?;
+    let cwd = work_dir.path();
+    let app = CliApp::new(Some(cwd.to_path_buf()));
+
+    let key_path = cwd.join("dev.key");
+    let _ = dvalin_cli::generate_keypair_file(&key_path)?;
+    let signing_key = dvalin_cli::load_signing_key(&key_path)?;
+    server_state.set_trusted_issuer(signing_key.verifying_key())?;
+
+    let token_exec = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "auth",
+            "token-sign",
+            "--key",
+            key_path.to_str().ok_or("utf8")?,
+            "--repo",
+            "demo",
+            "--subject",
+            "human:alice",
+            "--permission",
+            "read",
+            "--permission",
+            "write",
+            "--permission",
+            "land",
+        ])
+        .await?;
+    assert_eq!(token_exec.exit_code, CliExitCode::Success);
+    let token_env: CliJsonEnvelope<dvalin_cli::AuthTokenSignOutput> =
+        serde_json::from_str(token_exec.stdout.trim())?;
+    let token = token_env.data.ok_or("missing token")?.token;
+
+    let init_exec = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "init",
+            "--repo",
+            "demo",
+            "--actor",
+            "human:alice",
+            "--branch",
+            "refs/heads/main",
+        ])
+        .await?;
+    assert_eq!(init_exec.exit_code, CliExitCode::Success);
+
+    let ws_create = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "workspace",
+            "create",
+            "ws-init",
+            "--activate",
+        ])
+        .await?;
+    assert_eq!(ws_create.exit_code, CliExitCode::Success);
+
+    let ws_init_dir = cwd.join(".dvalin/workspaces/ws-init");
+    fs::create_dir_all(ws_init_dir.join("src"))?;
+    fs::write(
+        ws_init_dir.join("dvalin.toml"),
+        "[forge]\ndefault_timeout_secs = 30\n",
+    )?;
+    fs::write(ws_init_dir.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n")?;
+
+    let commit_init = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "commit",
+            "-m",
+            "initial full import",
+        ])
+        .await?;
+    assert_eq!(commit_init.exit_code, CliExitCode::Success);
+
+    let sparse_co = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "checkout",
+            "--ref",
+            "refs/heads/main",
+            "--sparse",
+            "src",
+            "--workspace-id",
+            "ws-agent",
+        ])
+        .await?;
+    assert_eq!(sparse_co.exit_code, CliExitCode::Success);
+
+    let ws_agent_dir = cwd.join(".dvalin/workspaces/ws-agent");
+    assert!(!ws_agent_dir.join("dvalin.toml").exists());
+    fs::write(ws_agent_dir.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n")?;
+
+    let commit_sparse = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "commit",
+            "--no-update-ref",
+            "-m",
+            "sparse edit",
+        ])
+        .await?;
+    assert_eq!(commit_sparse.exit_code, CliExitCode::Success);
+    let commit_env: CliJsonEnvelope<dvalin_cli::CommitOutput> =
+        serde_json::from_str(commit_sparse.stdout.trim())?;
+    let cs_id = commit_env.data.ok_or("missing commit data")?.changeset.id;
+
+    let land_exec = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "land",
+            "--changeset",
+            &cs_id.to_hex(),
+            "--target-ref",
+            "refs/heads/main",
+        ])
+        .await?;
+    assert_eq!(land_exec.exit_code, CliExitCode::Success);
+
+    let sync_full = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "sync",
+            "--workspace-id",
+            "ws-init",
+        ])
+        .await?;
+    assert_eq!(sync_full.exit_code, CliExitCode::Success);
+    assert!(
+        ws_init_dir.join("dvalin.toml").is_file(),
+        "full workspace `ws-init` must preserve non-sparse root file `dvalin.toml` across sync"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_init_dir.join("src/lib.rs"))?,
+        "pub fn v() -> u32 { 2 }\n"
+    );
+    Ok(())
+}

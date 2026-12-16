@@ -252,6 +252,7 @@ dvalind gc \
   --dry-run \
   --json
 
+# Stop `dvalind serve` (Ctrl+C in Terminal 1) before replacing `meta.db` via restore:
 dvalind restore \
   --backup /tmp/dvalin-quickstart/server/meta.backup.db \
   --data-dir /tmp/dvalin-quickstart/server/data \

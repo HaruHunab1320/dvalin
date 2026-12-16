@@ -80,6 +80,8 @@ struct WorkspaceRecord {
     root_path: PathBuf,
     overlay_dir: Option<PathBuf>,
     overlay_upperdir: Option<PathBuf>,
+    #[serde(default)]
+    sparse_prefixes: Vec<CanonicalPath>,
 }
 
 /// Local Copy-on-Write workspace materializer and `O(edited)` status scanner implementing
@@ -463,6 +465,7 @@ impl WorkspaceProvider for LocalWorkspaceProvider {
             root_path: ws_dir.clone(),
             overlay_dir: materialized.overlay_dir,
             overlay_upperdir: materialized.overlay_upperdir,
+            sparse_prefixes: request.sparse_prefixes.clone(),
         };
         self.save_record(&record)?;
 
