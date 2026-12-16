@@ -592,6 +592,24 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/cas/has-many", post(cas_has_many_handler))
         .route("/v1/cas/put-batch", post(cas_put_batch_handler))
         .route("/v1/cas/get-batch", post(cas_get_batch_handler))
+        .route("/v1/refs/{repo}", get(crate::api::list_refs_handler))
+        .route(
+            "/v1/changesets/{repo}/{changeset_id}",
+            get(crate::api::get_changeset_handler),
+        )
+        .route("/v1/vcs/commit", post(crate::api::vcs_commit_handler))
+        .route("/v1/vcs/merge", post(crate::api::vcs_merge_handler))
+        .route("/v1/vcs/rebase", post(crate::api::vcs_rebase_handler))
+        .route("/v1/vcs/land", post(crate::api::vcs_land_handler))
+        .route("/v1/query/read", post(crate::api::query_read_handler))
+        .route("/v1/query/tree", post(crate::api::query_tree_handler))
+        .route("/v1/query/diff", post(crate::api::query_diff_handler))
+        .route("/v1/query/history", post(crate::api::query_history_handler))
+        .route("/v1/query/blame", post(crate::api::query_blame_handler))
+        .route(
+            "/v1/query/affected",
+            post(crate::api::query_affected_handler),
+        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }

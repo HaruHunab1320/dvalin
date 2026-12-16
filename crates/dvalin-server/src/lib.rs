@@ -40,12 +40,18 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod error;
 pub mod tls;
 pub mod transport;
+pub mod vcs;
 
+pub use api::{
+    affected_paths, blame_path, diff_changesets, get_changeset, list_refs, list_tree, log_history,
+    read_file,
+};
 pub use audit::record_audit_event;
 pub use auth::{
     AuthVerifier, Ed25519Keypair, current_epoch_ms, decode_bearer_token, encode_bearer_token,
@@ -56,6 +62,11 @@ pub use tls::{
     TlsPemBundle, ensure_rustls_provider, generate_self_signed_tls, load_rustls_server_config,
 };
 pub use transport::{ServerHandle, ServerState, build_router, serve_listener};
+pub use vcs::{
+    build_and_persist_snapshot, commit, commit_changeset, find_lca, land, land_changeset,
+    load_snapshot_from_cas, merge, merge_changesets, persist_snapshot_to_cas, rebase,
+    rebase_changeset,
+};
 
 /// Returns the canonical daemon component identifier.
 #[must_use]
