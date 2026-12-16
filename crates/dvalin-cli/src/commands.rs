@@ -1454,10 +1454,10 @@ async fn refresh_workspace_after_commit(
         } else {
             Some(handle.root_path.clone())
         };
-    let existing_sparse = ctx
-        .load_workspace_meta(workspace_id)
-        .map(|meta| meta.sparse_prefixes)
-        .unwrap_or_else(|_| ctx.config.sparse_prefixes.clone());
+    let existing_sparse = ctx.load_workspace_meta(workspace_id).map_or_else(
+        |_| ctx.config.sparse_prefixes.clone(),
+        |meta| meta.sparse_prefixes,
+    );
     provider.destroy(workspace_id).await?;
     let _refreshed = provider
         .materialize(
