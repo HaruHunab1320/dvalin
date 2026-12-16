@@ -1,11 +1,36 @@
-//! Embedded SQLite WAL metadata store for Dvalin changesets, refs, leases, and audit logs.
+//! Embedded `SQLite` WAL metadata store for Dvalin changesets, refs, leases, and audit logs.
+//!
+//! # Examples
+//!
+//! ```
+//! use dvalin_core::{CasRefOutcome, ChangesetId, MetadataStore, RefName, RepoId};
+//! use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
+//!
+//! let dir = tempfile::tempdir()?;
+//! let db_path = dir.path().join("meta.db");
+//! let rt = tokio::runtime::Builder::new_current_thread()
+//!     .enable_all()
+//!     .build()?;
+//!
+//! rt.block_on(async move {
+//!     let store = SqliteMetadataStore::open(SqliteStoreConfig::new(&db_path)).await?;
+//!     let repo = RepoId::parse("dvalin")?;
+//!     let main = RefName::parse("refs/heads/main")?;
+//!     let head = ChangesetId::hash_canonical(b"example-root");
+//!
+//!     let outcome = store
+//!         .compare_and_swap_ref(&repo, &main, None, &head, 1_700_000_000_000)
+//!         .await?;
+//!     assert!(matches!(outcome, CasRefOutcome::Updated { .. }));
+//!     Ok::<(), Box<dyn std::error::Error>>(())
+//! })?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
-use thiserror::Error;
+pub mod error;
+pub mod migrations;
+pub mod sqlite;
 
-/// Errors returned by metadata persistence operations.
-#[derive(Debug, Error)]
-pub enum StoreError {
-    /// Requested metadata entity was not found.
-    #[error("metadata entity not found")]
-    NotFound,
-}
+pub use error::StoreError;
+pub use migrations::{LATEST_SCHEMA_VERSION, run_migrations, schema_version};
+pub use sqlite::{SqliteMetadataStore, SqliteStoreConfig};
