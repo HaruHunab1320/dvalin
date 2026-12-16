@@ -187,6 +187,111 @@ impl CanonicalPath {
     }
 }
 
+/// Validates a raw symlink target string resolved relative to `link_path.parent()`.
+///
+/// Rejects empty targets, targets exceeding [`MAX_PATH_BYTES`], NUL or ASCII control bytes,
+/// absolute paths (`/`, `\`, and Windows drive prefixes such as `C:`), segments exceeding
+/// [`MAX_SEGMENT_BYTES`], and relative `..` traversals that escape above the repository root.
+///
+/// # Examples
+///
+/// ```
+/// use dvalin_core::{CanonicalPath, validate_symlink_target};
+///
+/// let link = CanonicalPath::parse("crates/dvalin-core/CURRENT")?;
+/// validate_symlink_target(&link, "../README.md")?;
+/// assert!(validate_symlink_target(&link, "/etc/passwd").is_err());
+/// assert!(validate_symlink_target(&link, "../../../outside").is_err());
+/// assert!(validate_symlink_target(&link, "C:\\Windows\\win.ini").is_err());
+/// # Ok::<(), dvalin_core::DvalinError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`DvalinError::InvalidPath`] if `raw_target` is empty, malformed, absolute,
+/// or escapes above the repository root.
+pub fn validate_symlink_target(link_path: &CanonicalPath, raw_target: &str) -> Result<()> {
+    if raw_target.is_empty() {
+        return Err(DvalinError::InvalidPath {
+            path: raw_target.to_owned(),
+            reason: "symlink target must not be empty".to_owned(),
+        });
+    }
+    if raw_target.len() > MAX_PATH_BYTES {
+        return Err(DvalinError::InvalidPath {
+            path: raw_target.to_owned(),
+            reason: format!(
+                "symlink target exceeds {MAX_PATH_BYTES} bytes ({})",
+                raw_target.len()
+            ),
+        });
+    }
+    if raw_target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(DvalinError::InvalidPath {
+            path: raw_target.to_owned(),
+            reason: "symlink target contains NUL or ASCII control characters".to_owned(),
+        });
+    }
+    if raw_target.starts_with('/') {
+        return Err(DvalinError::InvalidPath {
+            path: raw_target.to_owned(),
+            reason: "symlink target must not be an absolute `/` path".to_owned(),
+        });
+    }
+    if raw_target.contains('\\') {
+        return Err(DvalinError::InvalidPath {
+            path: raw_target.to_owned(),
+            reason: "symlink target must not contain backslashes (`\\`)".to_owned(),
+        });
+    }
+
+    let bytes = raw_target.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(DvalinError::InvalidPath {
+            path: raw_target.to_owned(),
+            reason: "symlink target must not contain a Windows drive prefix".to_owned(),
+        });
+    }
+
+    let mut depth = link_path
+        .parent()
+        .map_or(0usize, |parent| parent.segments().count());
+    for segment in raw_target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| DvalinError::InvalidPath {
+                        path: raw_target.to_owned(),
+                        reason: format!(
+                            "symlink target from `{link_path}` escapes above repository root"
+                        ),
+                    })?;
+            }
+            _ => {
+                if segment.len() > MAX_SEGMENT_BYTES {
+                    return Err(DvalinError::InvalidPath {
+                        path: raw_target.to_owned(),
+                        reason: format!(
+                            "symlink target segment exceeds {MAX_SEGMENT_BYTES} bytes ({})",
+                            segment.len()
+                        ),
+                    });
+                }
+                depth = depth
+                    .checked_add(1)
+                    .ok_or_else(|| DvalinError::InvalidPath {
+                        path: raw_target.to_owned(),
+                        reason: "symlink target depth overflow".to_owned(),
+                    })?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl fmt::Debug for CanonicalPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CanonicalPath({:?})", self.0)
@@ -215,5 +320,56 @@ impl<'de> Deserialize<'de> for CanonicalPath {
     {
         let raw = String::deserialize(deserializer)?;
         Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symlink_target_accepts_safe_relative_paths() -> Result<()> {
+        let top_link = CanonicalPath::parse("latest")?;
+        validate_symlink_target(&top_link, "v1/bin/tool")?;
+        validate_symlink_target(&top_link, "./README.md")?;
+        validate_symlink_target(&top_link, "sub/dir/../file.txt")?;
+
+        let nested_link = CanonicalPath::parse("crates/dvalin-core/src/link")?;
+        validate_symlink_target(&nested_link, "../../../README.md")?;
+        validate_symlink_target(&nested_link, "../../dvalin-proto/src/lib.rs")?;
+        validate_symlink_target(&nested_link, "../../../")?;
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_target_rejects_empty_control_absolute_and_escape() -> Result<()> {
+        let top_link = CanonicalPath::parse("link")?;
+        let nested_link = CanonicalPath::parse("a/b/link")?;
+
+        for bad in [
+            "",
+            "/etc/passwd",
+            "//server/share",
+            "\\Windows\\System32",
+            "sub\\..\\..\\secret",
+            "C:",
+            "C:/Users/root",
+            "d:relative",
+            "bad\0byte",
+            "bad\nline",
+            "bad\x7fdel",
+        ] {
+            assert!(
+                validate_symlink_target(&nested_link, bad).is_err(),
+                "expected `{bad:?}` to fail symlink validation"
+            );
+        }
+
+        assert!(validate_symlink_target(&top_link, "..").is_err());
+        assert!(validate_symlink_target(&top_link, "./../file").is_err());
+        assert!(validate_symlink_target(&top_link, "sub/../../file").is_err());
+        assert!(validate_symlink_target(&nested_link, "../../../escape").is_err());
+        assert!(validate_symlink_target(&nested_link, "../../../a/b/bounce_back").is_err());
+        Ok(())
     }
 }

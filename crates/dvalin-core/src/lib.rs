@@ -6,9 +6,11 @@
 
 pub mod capability;
 pub mod changeset;
+pub mod diff;
 pub mod error;
 pub mod hash;
 pub mod id;
+pub mod merkle;
 pub mod path;
 pub mod traits;
 pub mod tree;
@@ -18,13 +20,20 @@ pub use changeset::{
     AuditEvent, BlameEntry, CasRefOutcome, Changeset, ChangesetBody, DeltaKind, NewAuditEvent,
     PathDelta, RefRecord, StoredChangeset, WorkspaceLease,
 };
+pub use diff::{
+    SubtreeHashDelta, TreeLookup, TreePatch, TreePatchOp, affected_subtrees, apply_patch,
+    diff_snapshots, diff_trees,
+};
 pub use error::{DvalinError, Result};
 pub use hash::{
     ACTION_DOMAIN_PREFIX, BLOB_DOMAIN_PREFIX, BlobHasher, BlobId, CHANGESET_DOMAIN_PREFIX,
     ChangesetId, ObjectId, TREE_DOMAIN_PREFIX, TreeId,
 };
 pub use id::{ActorId, RefName, RepoId, WalSeq, WorkspaceId};
-pub use path::{CanonicalPath, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, validate_segment};
+pub use merkle::{LeafEntry, LeafKind, MerkleTreeSnapshot, build_merkle_tree};
+pub use path::{
+    CanonicalPath, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, validate_segment, validate_symlink_target,
+};
 pub use traits::{
     CasStore, ColdStore, DirtyEntry, DirtyEntryKind, MaterializeRequest, MetadataStore,
     WorkspaceBackendKind, WorkspaceHandle, WorkspaceProvider, WorkspaceStatus,
