@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["fuzz"]
 members = [
   "crates/dvalin-core",
   "crates/dvalin-proto",
@@ -41,12 +42,20 @@ bytes = "1.12.2"
 cargo_metadata = "0.23.1"
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast", "std", "zeroize"] }
 hex = "0.4.3"
+hmac = "0.13.0"
+lru = "0.19.2"
 proptest = "1.12.0"
+reflink-copy = "0.1.34"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
+walkdir = "3.1.1"
 zstd = "0.14.5"
 
 [workspace.lints.rust]
