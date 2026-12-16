@@ -2996,7 +2996,7 @@ async fn upload_missing_objects(
 
     for chunk in to_upload.chunks(CAS_SYNC_BATCH_SIZE) {
         let frames =
-            encode_objects_as_frames(cas, chunk, candidate_sizes, ObjectEncoding::Zstd).await?;
+            encode_objects_as_frames(cas, chunk, candidate_sizes, ObjectEncoding::Raw).await?;
         let put_resp = client.put_batch(&frames).await?;
         uploaded += put_resp.stored.len() + put_resp.deduplicated.len();
         events.push(NdjsonEvent::Progress {
