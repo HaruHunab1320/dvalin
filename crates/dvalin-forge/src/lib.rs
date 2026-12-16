@@ -1,9 +1,12 @@
 //! VCS-native Merkle-cached CI engine (The Forge) for Dvalin.
 
 pub mod action_cache;
+pub mod bisect;
 pub mod error;
 pub mod graph;
+pub mod hooks;
 pub mod prune;
+pub mod queue;
 pub mod sandbox;
 pub mod worker;
 
@@ -24,6 +27,3 @@ pub use sandbox::{
 pub use worker::{
     BatchHandle, WarmWorkerPool, WorkerEvent, WorkerJob, WorkerJobResult, WorkerPoolConfig,
 };
-
-pub mod bisect;
-pub mod queue;
