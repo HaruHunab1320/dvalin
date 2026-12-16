@@ -1,11 +1,13 @@
-//! Bidirectional Git import and mirror bridge for Dvalin.
+//! Bidirectional Git importer (`git fast-export`) and incremental async mirror exporter
+//! (`git fast-import`) for Dvalin.
 
-use thiserror::Error;
+pub mod error;
+pub mod exporter;
+pub mod importer;
 
-/// Errors returned by Git import or mirror export pipelines.
-#[derive(Debug, Error)]
-pub enum GitBridgeError {
-    /// Git object or ref translation failed.
-    #[error("git bridge translation failed: {0}")]
-    Translation(String),
-}
+pub use error::{GitBridgeError, Result};
+pub use exporter::{
+    ExportReport, GitMirrorConfig, GitMirrorExporter, MirrorWatermark, MirrorWorker,
+    MirrorWorkerConfig, MirrorWorkerStatus, MirroredRef,
+};
+pub use importer::{GitImportConfig, GitImporter, ImportReport};

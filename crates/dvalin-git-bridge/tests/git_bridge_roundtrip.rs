@@ -1,0 +1,751 @@
+//! End-to-end bidirectional Git import, Dvalin landing, and async mirror export tests.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
+use dvalin_core::{
+    ActorId, BlobId, CanonicalPath, CasRefOutcome, CasStore, Changeset, ChangesetBody, ChangesetId,
+    EntryKind, FileMode, LeafEntry, LeafKind, MetadataStore, RefName, RepoId, Tree, TreeId,
+    build_merkle_tree, diff_trees,
+};
+use dvalin_git_bridge::{
+    GitBridgeError, GitImportConfig, GitImporter, GitMirrorConfig, GitMirrorExporter,
+    MirrorWatermark, MirrorWorker, MirrorWorkerConfig, MirroredRef,
+};
+use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
+use tempfile::TempDir;
+
+type BoxError = Box<dyn std::error::Error>;
+
+struct TestDvalinRepo {
+    cas: Arc<LocalNvmeCas>,
+    store: Arc<SqliteMetadataStore>,
+    repo: RepoId,
+    main_ref: RefName,
+}
+
+struct LandParams<'a> {
+    author: &'a str,
+    timestamp_ms: i64,
+    message: &'a str,
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> Result<String, BoxError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {:?} failed (status {:?}): {}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn init_git_repo_with_identity(repo: &Path) -> Result<(), BoxError> {
+    fs::create_dir_all(repo)?;
+    run_git(repo, &["init", "-b", "main"])?;
+    run_git(repo, &["config", "user.name", "Alice Dev"])?;
+    run_git(repo, &["config", "user.email", "alice@example.org"])?;
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), BoxError> {
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(mode);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+fn build_source_git_history(repo: &Path) -> Result<Vec<String>, BoxError> {
+    init_git_repo_with_identity(repo)?;
+
+    // Commit 1: regular files, executable script, relative symlink, nested subdir, spaced path
+    fs::write(repo.join("README.md"), b"# Dvalin Bridge Test\nline 2\n")?;
+    fs::create_dir_all(repo.join("bin"))?;
+    let script_path = repo.join("bin/deploy.sh");
+    fs::write(&script_path, b"#!/bin/sh\necho deploy\n")?;
+    set_mode(&script_path, 0o755)?;
+
+    fs::write(repo.join("bin/toggle.sh"), b"#!/bin/sh\necho toggled\n")?;
+    set_mode(&repo.join("bin/toggle.sh"), 0o644)?;
+
+    fs::create_dir_all(repo.join("nested/dir"))?;
+    fs::write(repo.join("nested/dir/config.toml"), b"mode = \"strict\"\n")?;
+    fs::write(
+        repo.join("nested/dir/drop_from_dvalin.txt"),
+        b"imported then deleted in dvalin\n",
+    )?;
+    symlink("../README.md", repo.join("nested/readme_link"))?;
+
+    fs::create_dir_all(repo.join("docs with space"))?;
+    fs::write(repo.join("docs with space/guide.txt"), b"spaced path\n")?;
+    fs::write(repo.join("obsolete.txt"), b"remove me later\n")?;
+
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-m", "initial git commit"])?;
+    let c1 = run_git(repo, &["rev-parse", "HEAD"])?;
+
+    // Commit 2: edit regular file and delete obsolete file
+    fs::write(
+        repo.join("README.md"),
+        b"# Dvalin Bridge Test\nupdated in git commit 2\n",
+    )?;
+    fs::remove_file(repo.join("obsolete.txt"))?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-m", "update readme and drop obsolete"])?;
+    let c2 = run_git(repo, &["rev-parse", "HEAD"])?;
+
+    // Commit 3: add binary fixture
+    fs::write(repo.join("nested/dir/data.bin"), b"\x00\x01\x02\xfe\xff")?;
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-m", "add binary fixture"])?;
+    let c3 = run_git(repo, &["rev-parse", "HEAD"])?;
+
+    Ok(vec![c1, c2, c3])
+}
+
+async fn open_test_stores(
+    root: &Path,
+) -> Result<(Arc<LocalNvmeCas>, Arc<SqliteMetadataStore>), BoxError> {
+    let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(root.join("cas")))?);
+    let store =
+        Arc::new(SqliteMetadataStore::open(SqliteStoreConfig::new(root.join("meta.db"))).await?);
+    Ok((cas, store))
+}
+
+async fn load_leaves_from_cas(
+    cas: &dyn CasStore,
+    root_tree: TreeId,
+) -> Result<BTreeMap<CanonicalPath, LeafEntry>, BoxError> {
+    let mut leaves = BTreeMap::new();
+    let mut stack: Vec<(TreeId, Option<CanonicalPath>)> = vec![(root_tree, None)];
+
+    while let Some((tree_id, prefix)) = stack.pop() {
+        let tree: Tree = cas.get_tree(&tree_id).await?;
+        for entry in tree.entries() {
+            let path = match &prefix {
+                None => CanonicalPath::parse(&entry.name)?,
+                Some(parent) => parent.join_segment(&entry.name)?,
+            };
+            match entry.kind {
+                EntryKind::Tree { id } => stack.push((id, Some(path))),
+                EntryKind::Blob { id, size } => {
+                    leaves.insert(
+                        path.clone(),
+                        LeafEntry::new(path, entry.mode, LeafKind::Blob { id, size })?,
+                    );
+                }
+                EntryKind::Symlink { target } => {
+                    leaves.insert(
+                        path.clone(),
+                        LeafEntry::new(path, FileMode::Symlink, LeafKind::Symlink { target })?,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(leaves)
+}
+
+async fn land_dvalin_changeset<F>(
+    ctx: &TestDvalinRepo,
+    params: LandParams<'_>,
+    mutate: F,
+) -> Result<ChangesetId, BoxError>
+where
+    F: FnOnce(&mut BTreeMap<CanonicalPath, LeafEntry>, &mut HashMap<CanonicalPath, Vec<u8>>),
+{
+    let current_ref = ctx
+        .store
+        .get_ref(&ctx.repo, &ctx.main_ref)
+        .await?
+        .ok_or("missing expected ref before landing changeset")?;
+    let parent_cs = ctx
+        .store
+        .get_changeset(&ctx.repo, &current_ref.target)
+        .await?
+        .ok_or("missing parent changeset")?;
+
+    let parent_leaves = load_leaves_from_cas(ctx.cas.as_ref(), parent_cs.changeset.tree).await?;
+    let mut next_leaves = parent_leaves.clone();
+    let mut new_blobs: HashMap<CanonicalPath, Vec<u8>> = HashMap::new();
+    mutate(&mut next_leaves, &mut new_blobs);
+
+    for (path, bytes) in new_blobs {
+        let blob_id = ctx.cas.put_blob(&bytes).await?;
+        let leaf = next_leaves
+            .get_mut(&path)
+            .ok_or("mutated blob path missing from next_leaves")?;
+        leaf.kind = match leaf.mode {
+            FileMode::Symlink => LeafKind::Symlink { target: blob_id },
+            FileMode::Regular | FileMode::Executable => LeafKind::Blob {
+                id: blob_id,
+                size: u64::try_from(bytes.len())?,
+            },
+            FileMode::Directory => return Err("unexpected directory leaf".into()),
+        };
+    }
+
+    let parent_snap = build_merkle_tree(parent_leaves.into_values())?;
+    let next_snap = build_merkle_tree(next_leaves.into_values())?;
+    for tree in next_snap.trees.values() {
+        ctx.cas.put_tree(tree).await?;
+    }
+
+    let deltas = diff_trees(
+        Some(&parent_snap.root),
+        Some(&next_snap.root),
+        &parent_snap,
+        &next_snap,
+    )?;
+
+    let cs = Changeset::from_body(ChangesetBody {
+        repo: ctx.repo.clone(),
+        parents: vec![current_ref.target],
+        tree: next_snap.root,
+        author: ActorId::parse(params.author)?,
+        timestamp_ms: params.timestamp_ms,
+        message: params.message.to_owned(),
+        deltas,
+        metadata: BTreeMap::new(),
+    })?;
+    ctx.store.append_changeset(&cs).await?;
+
+    let outcome = ctx
+        .store
+        .compare_and_swap_ref(
+            &ctx.repo,
+            &ctx.main_ref,
+            Some(&current_ref.target),
+            &cs.id,
+            params.timestamp_ms,
+        )
+        .await?;
+    assert!(matches!(outcome, CasRefOutcome::Updated { .. }));
+    Ok(cs.id)
+}
+
+fn put_placeholder_blob_leaf(
+    leaves: &mut BTreeMap<CanonicalPath, LeafEntry>,
+    blobs: &mut HashMap<CanonicalPath, Vec<u8>>,
+    raw_path: &str,
+    mode: FileMode,
+    content: &[u8],
+) -> Result<(), BoxError> {
+    let path = CanonicalPath::parse(raw_path)?;
+    let placeholder = BlobId::hash_bytes(content);
+    let kind = match mode {
+        FileMode::Symlink => LeafKind::Symlink {
+            target: placeholder,
+        },
+        FileMode::Regular | FileMode::Executable => LeafKind::Blob {
+            id: placeholder,
+            size: u64::try_from(content.len())?,
+        },
+        FileMode::Directory => return Err("directory leaf unsupported".into()),
+    };
+    leaves.insert(path.clone(), LeafEntry::new(path.clone(), mode, kind)?);
+    blobs.insert(path, content.to_vec());
+    Ok(())
+}
+
+async fn land_follow_up_dvalin_commits(
+    ctx: &TestDvalinRepo,
+    base_ts: i64,
+) -> Result<ChangesetId, BoxError> {
+    let _c4 = land_dvalin_changeset(
+        ctx,
+        LandParams {
+            author: "agent:lane-a",
+            timestamp_ms: base_ts + 10_000,
+            message: "dvalin c4: add script, symlink, and modify readme",
+        },
+        |leaves, blobs| {
+            let _ = put_placeholder_blob_leaf(
+                leaves,
+                blobs,
+                "bin/dvalin-tool.sh",
+                FileMode::Executable,
+                b"#!/bin/sh\necho dvalin\n",
+            );
+            let _ = put_placeholder_blob_leaf(
+                leaves,
+                blobs,
+                "nested/dir/config_link",
+                FileMode::Symlink,
+                b"config.toml",
+            );
+            let _ = put_placeholder_blob_leaf(
+                leaves,
+                blobs,
+                "README.md",
+                FileMode::Regular,
+                b"# Dvalin Bridge Test\nupdated in dvalin\n",
+            );
+        },
+    )
+    .await?;
+
+    let _c5 = land_dvalin_changeset(
+        ctx,
+        LandParams {
+            author: "agent:lane-b",
+            timestamp_ms: base_ts + 20_000,
+            message: "dvalin c5: chmod toggle.sh to executable",
+        },
+        |leaves, _blobs| {
+            if let Ok(p) = CanonicalPath::parse("bin/toggle.sh")
+                && let Some(entry) = leaves.get_mut(&p)
+            {
+                entry.mode = FileMode::Executable;
+            }
+        },
+    )
+    .await?;
+
+    land_dvalin_changeset(
+        ctx,
+        LandParams {
+            author: "agent:lane-b",
+            timestamp_ms: base_ts + 30_000,
+            message: "dvalin c6: delete imported drop_from_dvalin.txt",
+        },
+        |leaves, _blobs| {
+            if let Ok(p) = CanonicalPath::parse("nested/dir/drop_from_dvalin.txt") {
+                leaves.remove(&p);
+            }
+        },
+    )
+    .await
+}
+
+async fn wait_for_worker_target(
+    worker: &MirrorWorker,
+    target: ChangesetId,
+) -> Result<(), BoxError> {
+    let mut status_rx = worker.subscribe_status();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = status_rx.borrow().clone();
+            if current
+                .last_watermark
+                .as_ref()
+                .and_then(|wm| wm.last_mirrored_changeset)
+                == Some(target)
+            {
+                break;
+            }
+            if status_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        return Err(format!(
+            "mirror worker timed out waiting for {target}; status={:?}",
+            worker.status()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_checked_out_tree(checkout: &Path) -> Result<(), BoxError> {
+    assert_eq!(
+        fs::read(checkout.join("README.md"))?,
+        b"# Dvalin Bridge Test\nupdated in dvalin\n"
+    );
+
+    // Executable mode 0o755 preserved on original, added, and chmodded scripts
+    for rel in ["bin/deploy.sh", "bin/dvalin-tool.sh", "bin/toggle.sh"] {
+        let mode = fs::metadata(checkout.join(rel))?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "expected 0o755 for {rel}");
+    }
+    assert_eq!(
+        fs::read(checkout.join("bin/dvalin-tool.sh"))?,
+        b"#!/bin/sh\necho dvalin\n"
+    );
+
+    // Symlink targets preserved on both Git-imported and Dvalin-landed symlinks
+    assert_eq!(
+        fs::read_link(checkout.join("nested/readme_link"))?,
+        Path::new("../README.md")
+    );
+    assert_eq!(
+        fs::read_link(checkout.join("nested/dir/config_link"))?,
+        Path::new("config.toml")
+    );
+
+    // Binary content and space-containing paths bit-identical
+    assert_eq!(
+        fs::read(checkout.join("nested/dir/data.bin"))?,
+        b"\x00\x01\x02\xfe\xff"
+    );
+    assert_eq!(
+        fs::read(checkout.join("docs with space/guide.txt"))?,
+        b"spaced path\n"
+    );
+
+    // Deleted files from both Git and Dvalin are absent
+    assert!(!checkout.join("obsolete.txt").exists());
+    assert!(!checkout.join("nested/dir/drop_from_dvalin.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_bridge_roundtrip_and_async_mirror_worker() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let src_git = tmp.path().join("src_git");
+    let git_shas = build_source_git_history(&src_git)?;
+
+    let (cas, store) = open_test_stores(tmp.path()).await?;
+    let ctx = TestDvalinRepo {
+        cas: cas.clone(),
+        store: store.clone(),
+        repo: RepoId::parse("dvalin-bridge-repo")?,
+        main_ref: RefName::parse("refs/heads/main")?,
+    };
+
+    // 1. Import multi-commit Git history into Dvalin CAS + MetadataStore
+    let importer = GitImporter::new(cas.clone(), store.clone());
+    let import_report = importer
+        .import(&GitImportConfig::new(ctx.repo.clone(), &src_git))
+        .await?;
+
+    assert_eq!(import_report.commits_imported, 3);
+    assert!(import_report.blobs_stored >= 8);
+    assert!(import_report.trees_stored >= 4);
+    assert_eq!(import_report.git_commit_map.len(), 3);
+
+    let head_id = import_report
+        .head_changeset
+        .ok_or("expected imported head_changeset")?;
+    assert_eq!(import_report.changeset_for_git(&git_shas[2]), Some(head_id));
+    assert_eq!(
+        import_report.git_for_changeset(&head_id),
+        Some(git_shas[2].as_str())
+    );
+
+    let history = store.log_history(&ctx.repo, &head_id, 10).await?;
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].changeset.message.trim(), "add binary fixture");
+    assert_eq!(history[2].changeset.message.trim(), "initial git commit");
+    assert_eq!(
+        history[2].changeset.author.as_str(),
+        "Alice Dev <alice@example.org>"
+    );
+
+    // 2. Initial mirror export to bare remote + idempotent second run
+    let staging_git = tmp.path().join("staging.git");
+    let bare_remote = tmp.path().join("remote.git");
+    let init_bare = Command::new("git")
+        .args(["init", "--bare", "-b", "main"])
+        .arg(&bare_remote)
+        .output()?;
+    assert!(init_bare.status.success());
+
+    let watermark_path = tmp.path().join("state/mirror_watermark.json");
+    let mirror_cfg = GitMirrorConfig::new(ctx.repo.clone(), &staging_git, &watermark_path)
+        .with_refs(vec![ctx.main_ref.clone()])
+        .with_remote(Some(bare_remote.display().to_string()));
+
+    let exporter = Arc::new(GitMirrorExporter::new(cas.clone(), store.clone()));
+    let export_1 = exporter.export(&mirror_cfg).await?;
+    assert_eq!(export_1.commits_exported, 3);
+    assert!(export_1.pushed);
+    assert_eq!(export_1.watermark.last_mirrored_changeset, Some(head_id));
+
+    let export_2 = exporter.export(&mirror_cfg).await?;
+    assert_eq!(export_2.commits_exported, 0);
+    assert!(!export_2.pushed);
+
+    // 3. Land Dvalin changesets (add, modify, chmod, symlink, delete) & mirror via MirrorWorker
+    let dvalin_tip = land_follow_up_dvalin_commits(&ctx, history[0].changeset.timestamp_ms).await?;
+
+    let worker = MirrorWorker::spawn(
+        exporter.clone(),
+        MirrorWorkerConfig::new(mirror_cfg.clone(), Duration::from_millis(25)),
+    );
+    wait_for_worker_target(&worker, dvalin_tip).await?;
+    assert_eq!(worker.status().total_commits_exported, 3);
+    assert_eq!(worker.status().last_error, None);
+
+    let idle_tick = worker.tick_once().await?;
+    assert_eq!(idle_tick.commits_exported, 0);
+    worker.shutdown().await?;
+
+    let export_3 = exporter.export(&mirror_cfg).await?;
+    assert_eq!(export_3.commits_exported, 0);
+    assert!(!export_3.pushed);
+
+    // 4. Clone bare remote into fresh checkout and verify bit-identical contents & history
+    let fresh_checkout = tmp.path().join("fresh_clone");
+    let clone_out = Command::new("git")
+        .args(["clone", "-b", "main"])
+        .arg(&bare_remote)
+        .arg(&fresh_checkout)
+        .output()?;
+    assert!(
+        clone_out.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+
+    verify_checked_out_tree(&fresh_checkout)?;
+
+    let log_subjects = run_git(&fresh_checkout, &["log", "--format=%s"])?;
+    let subjects: Vec<&str> = log_subjects.lines().collect();
+    assert_eq!(
+        subjects,
+        vec![
+            "dvalin c6: delete imported drop_from_dvalin.txt",
+            "dvalin c5: chmod toggle.sh to executable",
+            "dvalin c4: add script, symlink, and modify readme",
+            "add binary fixture",
+            "update readme and drop obsolete",
+            "initial git commit",
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_history_and_branch_selection_import() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let src_git = tmp.path().join("src_bounded");
+    let shas = build_source_git_history(&src_git)?;
+
+    run_git(&src_git, &["checkout", "-b", "side", &shas[1]])?;
+    fs::write(src_git.join("side.txt"), b"side branch only\n")?;
+    run_git(&src_git, &["add", "side.txt"])?;
+    run_git(&src_git, &["commit", "-m", "side commit"])?;
+    run_git(&src_git, &["checkout", "main"])?;
+
+    let (cas, store) = open_test_stores(tmp.path()).await?;
+    let repo = RepoId::parse("bounded-repo")?;
+    let importer = GitImporter::new(cas.clone(), store.clone());
+
+    let cfg = GitImportConfig::new(repo.clone(), &src_git)
+        .with_refs(vec!["refs/heads/main".to_owned()])
+        .with_max_commits(Some(2));
+    let report = importer.import(&cfg).await?;
+
+    assert_eq!(report.commits_imported, 2);
+    assert_eq!(report.imported_refs.len(), 1);
+    let main_ref = RefName::parse("refs/heads/main")?;
+    let side_ref = RefName::parse("refs/heads/side")?;
+    assert!(report.imported_refs.contains_key(&main_ref));
+    assert!(store.get_ref(&repo, &side_ref).await?.is_none());
+
+    let head = report.head_changeset.ok_or("missing bounded head")?;
+    let history = store.log_history(&repo, &head, 10).await?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].changeset.parents, []);
+
+    let bounded_root_leaves = load_leaves_from_cas(cas.as_ref(), history[1].changeset.tree).await?;
+    assert!(bounded_root_leaves.contains_key(&CanonicalPath::parse("bin/deploy.sh")?));
+    assert!(bounded_root_leaves.contains_key(&CanonicalPath::parse("nested/readme_link")?));
+    assert!(!bounded_root_leaves.contains_key(&CanonicalPath::parse("obsolete.txt")?));
+    assert!(!bounded_root_leaves.contains_key(&CanonicalPath::parse("side.txt")?));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_branch_merge_commit_roundtrip() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let src_git = tmp.path().join("src_merge");
+    init_git_repo_with_identity(&src_git)?;
+
+    fs::write(src_git.join("base.txt"), b"base\n")?;
+    run_git(&src_git, &["add", "base.txt"])?;
+    run_git(&src_git, &["commit", "-m", "root"])?;
+
+    run_git(&src_git, &["checkout", "-b", "feat"])?;
+    fs::write(src_git.join("feat.txt"), b"feature\n")?;
+    run_git(&src_git, &["add", "feat.txt"])?;
+    run_git(&src_git, &["commit", "-m", "feat work"])?;
+
+    run_git(&src_git, &["checkout", "main"])?;
+    fs::write(src_git.join("main.txt"), b"main\n")?;
+    run_git(&src_git, &["add", "main.txt"])?;
+    run_git(&src_git, &["commit", "-m", "main work"])?;
+    run_git(&src_git, &["merge", "--no-ff", "feat", "-m", "merge feat"])?;
+
+    let (cas, store) = open_test_stores(tmp.path()).await?;
+    let repo = RepoId::parse("merge-repo")?;
+    let importer = GitImporter::new(cas.clone(), store.clone());
+    let import_report = importer
+        .import(&GitImportConfig::new(repo.clone(), &src_git))
+        .await?;
+    assert_eq!(import_report.commits_imported, 4);
+
+    let main_ref = RefName::parse("refs/heads/main")?;
+    let feat_ref = RefName::parse("refs/heads/feat")?;
+    let main_head = *import_report
+        .imported_refs
+        .get(&main_ref)
+        .ok_or("missing main ref")?;
+    let merge_cs = store
+        .get_changeset(&repo, &main_head)
+        .await?
+        .ok_or("missing merge changeset")?;
+    assert_eq!(merge_cs.changeset.parents.len(), 2);
+
+    let mirror_git = tmp.path().join("mirror_merge.git");
+    let wm_path = tmp.path().join("merge_wm.json");
+    let exporter = GitMirrorExporter::new(cas, store);
+    let export_report = exporter
+        .export(&GitMirrorConfig::new(repo, &mirror_git, &wm_path))
+        .await?;
+    assert_eq!(export_report.commits_exported, 4);
+    assert!(export_report.updated_refs.contains_key(&main_ref));
+    assert!(export_report.updated_refs.contains_key(&feat_ref));
+
+    let parents_line = run_git(
+        &mirror_git,
+        &["rev-list", "--parents", "-n", "1", "refs/heads/main"],
+    )?;
+    assert_eq!(parents_line.split_whitespace().count(), 3);
+    let ls_main = run_git(&mirror_git, &["ls-tree", "--name-only", "refs/heads/main"])?;
+    assert!(ls_main.contains("feat.txt"));
+    assert!(ls_main.contains("main.txt"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn importer_rejects_escaping_symlinks_and_supports_incremental_inline_streams()
+-> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let (cas, store) = open_test_stores(tmp.path()).await?;
+    let repo = RepoId::parse("stream-tests")?;
+    let importer = GitImporter::new(cas.clone(), store.clone());
+    let cfg = GitImportConfig::new(repo.clone(), tmp.path());
+
+    let escape_stream = b"\
+blob
+mark :1
+data 10
+../outside
+commit refs/heads/main
+mark :2
+author Alice <alice@example.org> 1700000000 +0000
+committer Alice <alice@example.org> 1700000000 +0000
+data 8
+bad link
+M 120000 :1 escape
+";
+    let err = importer
+        .import_stream(&cfg, escape_stream)
+        .await
+        .err()
+        .ok_or("expected escaping symlink to be rejected")?;
+    assert!(matches!(err, GitBridgeError::Core(_)));
+
+    let valid_stream = b"\
+commit refs/heads/main
+mark :1
+original-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+author Alice <alice@example.org> 1700000000 +0000
+committer Bob <bob@example.org> 1700000005 +0000
+data 5
+no-nlM 100644 inline \"dir with space/hello.txt\"
+data 5
+hello
+commit refs/heads/main
+mark :2
+original-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+author Alice <alice@example.org> 1700000010 +0000
+committer Bob <bob@example.org> 1700000010 +0000
+data 10
+make emptyfrom :1
+deleteall
+";
+    let report = importer.import_stream(&cfg, valid_stream).await?;
+    assert_eq!(report.commits_imported, 2);
+
+    let head = report.head_changeset.ok_or("missing head")?;
+    let history = store.log_history(&repo, &head, 5).await?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].changeset.message, "make empty");
+    assert_eq!(history[1].changeset.message, "no-nl");
+    assert_eq!(
+        history[1]
+            .changeset
+            .metadata
+            .get("git.committer")
+            .map(String::as_str),
+        Some("Bob <bob@example.org>")
+    );
+
+    let root_tree = cas.get_tree(&history[0].changeset.tree).await?;
+    assert!(root_tree.is_empty());
+
+    let mirror_repo = tmp.path().join("empty_mirror.git");
+    let wm_path = tmp.path().join("empty_wm.json");
+    let exporter = GitMirrorExporter::new(cas, store);
+    let export_report = exporter
+        .export(&GitMirrorConfig::new(repo, &mirror_repo, &wm_path))
+        .await?;
+    assert_eq!(export_report.commits_exported, 2);
+
+    let ls_tree = run_git(&mirror_repo, &["ls-tree", "-r", "refs/heads/main"])?;
+    assert_eq!(ls_tree, "");
+    let parent_ls = run_git(&mirror_repo, &["ls-tree", "-r", "refs/heads/main^"])?;
+    assert!(parent_ls.contains("dir with space/hello.txt"));
+
+    Ok(())
+}
+
+#[test]
+fn mirror_watermark_atomic_json_roundtrip_and_rejects_corrupt_json() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let wm_path = tmp.path().join("nested/watermark.json");
+    let cs_id = ChangesetId::hash_canonical(b"cs-tip");
+    let mut watermark = MirrorWatermark {
+        last_mirrored_changeset: Some(cs_id),
+        ref_map: BTreeMap::new(),
+        exported_commits: BTreeMap::new(),
+        updated_at_ms: 1_700_000_123_456,
+    };
+    let main_ref = RefName::parse("refs/heads/main")?;
+    watermark.ref_map.insert(
+        main_ref,
+        MirroredRef {
+            changeset_id: cs_id,
+            git_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        },
+    );
+    watermark
+        .exported_commits
+        .insert(cs_id, "0123456789abcdef0123456789abcdef01234567".to_owned());
+
+    watermark.save_atomic(&wm_path)?;
+    let loaded = MirrorWatermark::load(&wm_path)?.ok_or("expected saved watermark")?;
+    assert_eq!(loaded, watermark);
+
+    let bad_path = tmp.path().join("corrupt.json");
+    fs::write(&bad_path, "{ not valid json")?;
+    let err = MirrorWatermark::load(&bad_path)
+        .err()
+        .ok_or("expected corrupt JSON error")?;
+    assert!(matches!(err, GitBridgeError::Watermark { .. }));
+    Ok(())
+}
