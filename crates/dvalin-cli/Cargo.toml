@@ -14,11 +14,25 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 dvalin-cas.workspace = true
 dvalin-core.workspace = true
 dvalin-proto.workspace = true
 dvalin-workspace.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

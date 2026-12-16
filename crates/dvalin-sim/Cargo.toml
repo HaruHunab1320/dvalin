@@ -18,6 +18,7 @@ path = "../../tests/architecture_dag.rs"
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 dvalin-cas.workspace = true
 dvalin-cli.workspace = true
 dvalin-core.workspace = true
@@ -27,7 +28,17 @@ dvalin-proto.workspace = true
 dvalin-server.workspace = true
 dvalin-store.workspace = true
 dvalin-workspace.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 cargo_metadata.workspace = true
