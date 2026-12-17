@@ -679,6 +679,7 @@ dependencies = [
  "clap",
  "dvalin-cas",
  "dvalin-core",
+ "dvalin-git-bridge",
  "dvalin-proto",
  "dvalin-store",
  "ed25519-dalek",
