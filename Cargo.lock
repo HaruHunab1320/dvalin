@@ -574,6 +574,7 @@ dependencies = [
  "lru",
  "proptest",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

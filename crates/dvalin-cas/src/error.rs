@@ -9,6 +9,15 @@ pub type Result<T> = std::result::Result<T, CasError>;
 /// Structured errors returned by local `NVMe`, streaming, and cold-tier CAS operations.
 #[derive(Debug, Error)]
 pub enum CasError {
+    /// Payload exceeds [`LocalCasConfig::max_decompressed_bytes`](crate::LocalCasConfig::max_decompressed_bytes).
+    #[error("CAS object payload ({size} bytes) exceeds max_decompressed_bytes ({max_bytes} bytes)")]
+    ObjectTooLarge {
+        /// Rejected payload size in bytes.
+        size: usize,
+        /// Configured maximum uncompressed payload size in bytes.
+        max_bytes: usize,
+    },
+
     /// Filesystem or stream I/O failure.
     #[error("CAS I/O error: {0}")]
     Io(#[from] std::io::Error),

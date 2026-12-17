@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dvalin_core::{
     ActorId, BlobId, CanonicalPath, CasRefOutcome, CasStore, Changeset, ChangesetBody, ChangesetId,
     FileMode, LeafEntry, LeafKind, MAX_PATH_BYTES, MerkleTreeSnapshot, MetadataStore, ObjectId,
-    RefName, RepoId, TreeId, build_merkle_tree, diff_trees, validate_symlink_target,
+    RefName, RepoId, Tree, TreeId, build_merkle_tree, diff_trees, validate_symlink_target,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
@@ -19,6 +19,10 @@ use crate::error::{GitBridgeError, Result};
 const MAX_ACTOR_ID_BYTES: usize = 256;
 const STREAM_BUF_CAPACITY: usize = 64 * 1024;
 const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
+const PENDING_BLOB_BATCH_COUNT: usize = 128;
+const PENDING_BLOB_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const PENDING_TREE_BATCH_COUNT: usize = 128;
+const PENDING_COMMIT_BATCH_COUNT: usize = 64;
 
 /// Policy controlling how `git fast-export` gitlink (`160000` submodule) entries are handled.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -259,7 +263,64 @@ impl GitImporter {
             }
         }
 
+        self.flush_pending_commits(&mut state).await?;
         Ok(state)
+    }
+
+    async fn flush_pending_blobs(&self, state: &mut ImportState<'_>) -> Result<()> {
+        if state.pending_blobs.is_empty() {
+            return Ok(());
+        }
+        state.pending_blob_bytes = 0;
+        let drained = std::mem::take(&mut state.pending_blobs);
+        let mut expected_ids = Vec::with_capacity(drained.len());
+        let mut payloads = Vec::with_capacity(drained.len());
+        for (id, bytes) in drained {
+            expected_ids.push(id);
+            payloads.push(bytes);
+        }
+        let stored_ids = self.cas.put_blobs_batch(&payloads).await?;
+        if stored_ids != expected_ids {
+            return Err(GitBridgeError::Translation(
+                "CAS put_blobs_batch returned mismatched BlobId vector".to_owned(),
+            ));
+        }
+        state.blobs_stored += stored_ids.len();
+        Ok(())
+    }
+
+    async fn flush_pending_trees(&self, state: &mut ImportState<'_>) -> Result<()> {
+        if state.pending_trees.is_empty() {
+            return Ok(());
+        }
+        let drained = std::mem::take(&mut state.pending_trees);
+        let mut expected_ids = Vec::with_capacity(drained.len());
+        let mut trees = Vec::with_capacity(drained.len());
+        for (id, tree) in drained {
+            expected_ids.push(id);
+            trees.push(tree);
+        }
+        let stored_ids = self.cas.put_trees_batch(&trees).await?;
+        if stored_ids != expected_ids {
+            return Err(GitBridgeError::Translation(
+                "CAS put_trees_batch returned mismatched TreeId vector".to_owned(),
+            ));
+        }
+        state.trees_stored += stored_ids.len();
+        Ok(())
+    }
+
+    async fn flush_pending_commits(&self, state: &mut ImportState<'_>) -> Result<()> {
+        self.flush_pending_blobs(state).await?;
+        self.flush_pending_trees(state).await?;
+        if state.pending_changesets.is_empty() {
+            return Ok(());
+        }
+        let changesets = std::mem::take(&mut state.pending_changesets);
+        for changeset in changesets {
+            let _stored = self.metadata.append_changeset(&changeset).await?;
+        }
+        Ok(())
     }
 
     async fn finalize_import_report(
@@ -324,7 +385,7 @@ impl GitImporter {
             }
         }
 
-        let stored = self.persist_blob(&payload, state).await?;
+        let stored = self.persist_blob(payload, state).await?;
         if let Some(mark_id) = mark {
             state.blobs_by_mark.insert(mark_id, stored.clone());
         }
@@ -379,8 +440,7 @@ impl GitImporter {
         let snapshot = build_merkle_tree(leaves.values().cloned())?;
         for (tree_id, tree) in &snapshot.trees {
             if state.seen_trees.insert(*tree_id) {
-                self.cas.put_tree(tree).await?;
-                state.trees_stored += 1;
+                state.pending_trees.push((*tree_id, tree.clone()));
             }
         }
 
@@ -397,18 +457,27 @@ impl GitImporter {
 
         let changeset =
             build_imported_changeset(&config.repo, &header, resolved.parents, &snapshot, deltas)?;
-        let _stored = self.metadata.append_changeset(&changeset).await?;
+        let changeset_id = changeset.id;
+        state.pending_changesets.push(changeset);
 
         record_imported_commit(
             state,
             ref_name,
             header.mark,
             header.original_oid,
-            changeset.id,
+            changeset_id,
             leaves,
             skipped_submodules,
             snapshot,
         );
+
+        if state.pending_blobs.len() >= PENDING_BLOB_BATCH_COUNT
+            || state.pending_blob_bytes >= PENDING_BLOB_BATCH_BYTES
+            || state.pending_trees.len() >= PENDING_TREE_BATCH_COUNT
+            || state.pending_changesets.len() >= PENDING_COMMIT_BATCH_COUNT
+        {
+            self.flush_pending_commits(state).await?;
+        }
         Ok(())
     }
 
@@ -539,7 +608,7 @@ impl GitImporter {
             let byte_len = parse_data_len(len_raw, reader.line())?;
             let payload = reader.read_exact_bytes(byte_len).await?;
             reader.consume_optional_lf().await?;
-            BlobSource::Stored(self.persist_blob(&payload, state).await?)
+            BlobSource::Stored(self.persist_blob(payload, state).await?)
         } else {
             BlobSource::Ref(dataref_raw.to_owned())
         };
@@ -580,7 +649,7 @@ impl GitImporter {
                     });
                 }
                 let marker = format!("submodule-commit:{oid}\n");
-                let stored = self.persist_blob(marker.as_bytes(), state).await?;
+                let stored = self.persist_blob(marker.into_bytes(), state).await?;
                 Ok(ParsedFileOp::Modify {
                     mode: FileMode::Regular,
                     blob: BlobSource::Stored(stored),
@@ -625,7 +694,9 @@ impl GitImporter {
                     clear_conflicting_paths(leaves, path);
                     remove_skipped_submodules_conflicting(skipped_submodules, path);
                     skipped_submodules.remove(path);
-                    let leaf = self.build_leaf_entry(path.clone(), *mode, &stored).await?;
+                    let leaf = self
+                        .build_leaf_entry(path.clone(), *mode, &stored, state)
+                        .await?;
                     leaves.insert(path.clone(), leaf);
                 }
             }
@@ -656,7 +727,7 @@ impl GitImporter {
                 }
                 if let Some(repo_path) = state.source_repo {
                     let raw = read_git_blob_fallback(repo_path, dataref).await?;
-                    let stored = self.persist_blob(&raw, state).await?;
+                    let stored = self.persist_blob(raw, state).await?;
                     state.blobs_by_oid.insert(dataref.clone(), stored.clone());
                     return Ok(stored);
                 }
@@ -672,6 +743,7 @@ impl GitImporter {
         path: CanonicalPath,
         mode: FileMode,
         stored: &StoredBlob,
+        state: &mut ImportState<'_>,
     ) -> Result<LeafEntry> {
         match mode {
             FileMode::Regular | FileMode::Executable => LeafEntry::new(
@@ -684,9 +756,11 @@ impl GitImporter {
             )
             .map_err(GitBridgeError::from),
             FileMode::Symlink => {
-                let target_bytes = match &stored.small_bytes {
-                    Some(bytes) => bytes.clone(),
-                    None => self.cas.get_blob(&stored.id).await?,
+                let target_bytes = if let Some(bytes) = &stored.small_bytes {
+                    bytes.clone()
+                } else {
+                    self.flush_pending_blobs(state).await?;
+                    self.cas.get_blob(&stored.id).await?
                 };
                 let target_str = std::str::from_utf8(&target_bytes).map_err(|err| {
                     GitBridgeError::Translation(format!(
@@ -708,15 +782,24 @@ impl GitImporter {
         }
     }
 
-    async fn persist_blob(&self, bytes: &[u8], state: &mut ImportState<'_>) -> Result<StoredBlob> {
-        let id = BlobId::hash_bytes(bytes);
+    async fn persist_blob(
+        &self,
+        bytes: Vec<u8>,
+        state: &mut ImportState<'_>,
+    ) -> Result<StoredBlob> {
+        let id = BlobId::hash_bytes(&bytes);
         let size = u64::try_from(bytes.len())
             .map_err(|_| GitBridgeError::Translation("blob length exceeds u64::MAX".to_owned()))?;
+        let small_bytes = (bytes.len() <= MAX_PATH_BYTES).then(|| bytes.clone());
         if state.seen_blobs.insert(id) {
-            self.cas.put_blob(bytes).await?;
-            state.blobs_stored += 1;
+            state.pending_blob_bytes = state.pending_blob_bytes.saturating_add(bytes.len());
+            state.pending_blobs.push((id, bytes));
+            if state.pending_blobs.len() >= PENDING_BLOB_BATCH_COUNT
+                || state.pending_blob_bytes >= PENDING_BLOB_BATCH_BYTES
+            {
+                self.flush_pending_blobs(state).await?;
+            }
         }
-        let small_bytes = (bytes.len() <= MAX_PATH_BYTES).then(|| bytes.to_vec());
         Ok(StoredBlob {
             id,
             size,
@@ -795,6 +878,7 @@ impl GitImporter {
             .await?;
         }
 
+        self.flush_pending_blobs(state).await?;
         Ok(SeededGitTree {
             leaves,
             skipped_submodules,
@@ -841,7 +925,7 @@ impl GitImporter {
                     cached.clone()
                 } else {
                     let raw = read_git_blob_fallback(source_repo, obj_oid).await?;
-                    let stored = self.persist_blob(&raw, state).await?;
+                    let stored = self.persist_blob(raw, state).await?;
                     state
                         .blobs_by_oid
                         .insert(obj_oid.to_owned(), stored.clone());
@@ -851,7 +935,7 @@ impl GitImporter {
                 remove_skipped_submodules_conflicting(skipped_submodules, &path);
                 skipped_submodules.remove(&path);
                 let leaf = self
-                    .build_leaf_entry(path.clone(), file_mode, &stored)
+                    .build_leaf_entry(path.clone(), file_mode, &stored, state)
                     .await?;
                 leaves.insert(path, leaf);
                 Ok(())
@@ -889,7 +973,7 @@ impl GitImporter {
                     )));
                 }
                 let marker = format!("submodule-commit:{sub_oid}\n");
-                let stored = self.persist_blob(marker.as_bytes(), state).await?;
+                let stored = self.persist_blob(marker.into_bytes(), state).await?;
                 clear_conflicting_paths(leaves, &path);
                 remove_skipped_submodules_conflicting(skipped_submodules, &path);
                 skipped_submodules.remove(&path);
@@ -984,6 +1068,10 @@ struct ImportState<'a> {
     commits_imported: usize,
     blobs_stored: usize,
     trees_stored: usize,
+    pending_blobs: Vec<(BlobId, Vec<u8>)>,
+    pending_blob_bytes: usize,
+    pending_trees: Vec<(TreeId, Tree)>,
+    pending_changesets: Vec<Changeset>,
 }
 
 impl<'a> ImportState<'a> {
@@ -1006,6 +1094,10 @@ impl<'a> ImportState<'a> {
             commits_imported: 0,
             blobs_stored: 0,
             trees_stored: 0,
+            pending_blobs: Vec::new(),
+            pending_blob_bytes: 0,
+            pending_trees: Vec::new(),
+            pending_changesets: Vec::new(),
         }
     }
 }

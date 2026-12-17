@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use dvalin_cas::{CasError, LocalCasConfig, LocalNvmeCas};
 use dvalin_core::{BlobId, CasStore, DvalinError, EntryKind, FileMode, ObjectId, Tree, TreeEntry};
@@ -456,5 +457,97 @@ async fn zstd_decompression_bomb_exceeding_max_decompressed_bytes_is_rejected() 
         matches!(read_err, DvalinError::Storage(ref msg) if msg.contains("decompression") || msg.contains("max_decompressed_bytes")),
         "expected DvalinError::Storage decompression failure, got {read_err:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn put_blobs_batch_and_put_trees_batch_dedup_lru_mtime_and_size_limit() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = LocalCasConfig::new(dir.path());
+    cfg.max_decompressed_bytes = 2048;
+    let cas = LocalNvmeCas::new(cfg)?;
+
+    assert_eq!(cas.put_blobs_batch(&[]).await?, Vec::new());
+    assert_eq!(cas.put_trees_batch(&[]).await?, Vec::new());
+
+    // Pre-existing blob with an old mtime must keep puts unchanged while refreshing its mtime.
+    let existing_payload = b"already-on-disk-blob".to_vec();
+    let existing_id = cas.put_blob(&existing_payload).await?;
+    let existing_path = cas.shard_path(&ObjectId::Blob(existing_id));
+    let old_timestamp = SystemTime::now()
+        .checked_sub(Duration::from_secs(3600))
+        .ok_or("clock underflow")?;
+    OpenOptions::new()
+        .write(true)
+        .open(&existing_path)?
+        .set_modified(old_timestamp)?;
+    let prior_mtime = fs::metadata(&existing_path)?.modified()?;
+    cas.clear_cache();
+
+    let b1 = b"batch-blob-alpha".to_vec();
+    let b2 = b"batch-blob-beta".to_vec();
+    let before_stats = cas.stats();
+    assert_eq!(before_stats.puts, 1);
+
+    let batch_blobs = vec![existing_payload.clone(), b1.clone(), b2.clone(), b1.clone()];
+    let blob_ids = cas.put_blobs_batch(&batch_blobs).await?;
+    assert_eq!(blob_ids.len(), 4);
+    assert_eq!(blob_ids[0], existing_id);
+    assert_eq!(blob_ids[1], BlobId::hash_bytes(&b1));
+    assert_eq!(blob_ids[2], BlobId::hash_bytes(&b2));
+    assert_eq!(blob_ids[3], blob_ids[1]);
+
+    let after_blobs = cas.stats();
+    assert_eq!(after_blobs.puts, 3);
+    assert_eq!(
+        after_blobs.put_bytes,
+        u64::try_from(existing_payload.len() + b1.len() + b2.len())?
+    );
+    let refreshed_mtime = fs::metadata(&existing_path)?.modified()?;
+    assert!(refreshed_mtime > prior_mtime);
+
+    // Newly written batch items serve immediate RAM LRU hits.
+    assert_eq!(cas.get_blob(&blob_ids[1]).await?, b1);
+    assert_eq!(cas.get_blob(&blob_ids[2]).await?, b2);
+    assert_eq!(cas.stats().hits, after_blobs.hits + 2);
+    assert_eq!(cas.stats().misses, after_blobs.misses);
+
+    cas.clear_cache();
+    assert_eq!(cas.get_blob(&blob_ids[1]).await?, b1);
+    assert_eq!(cas.get_blob(&blob_ids[2]).await?, b2);
+
+    // Test put_trees_batch with duplicates, LRU hit, and disk read-back.
+    let t1 = sample_tree(b"tree-batch-one")?;
+    let t2 = sample_tree(b"tree-batch-two")?;
+    let tree_ids = cas
+        .put_trees_batch(&[t1.clone(), t2.clone(), t1.clone()])
+        .await?;
+    assert_eq!(tree_ids.len(), 3);
+    assert_eq!(tree_ids[0], t1.compute_id()?);
+    assert_eq!(tree_ids[1], t2.compute_id()?);
+    assert_eq!(tree_ids[2], tree_ids[0]);
+    assert_eq!(cas.stats().puts, 5);
+
+    let hits_before_trees = cas.stats().hits;
+    assert_eq!(cas.get_tree(&tree_ids[0]).await?, t1);
+    assert_eq!(cas.get_tree(&tree_ids[1]).await?, t2);
+    assert_eq!(cas.stats().hits, hits_before_trees + 2);
+
+    cas.clear_cache();
+    assert_eq!(cas.get_tree(&tree_ids[0]).await?, t1);
+    assert_eq!(cas.get_tree(&tree_ids[1]).await?, t2);
+
+    // Atomic max_decompressed_bytes enforcement: rejects batch upfront before writing siblings.
+    let small_unwritten = b"never-persisted-sibling".to_vec();
+    let small_unwritten_id = BlobId::hash_bytes(&small_unwritten);
+    let oversized = vec![0x7Au8; 4096];
+    let oversized_err = cas
+        .put_blobs_batch(&[small_unwritten, oversized])
+        .await
+        .err()
+        .ok_or("expected ObjectTooLarge failure for oversized batch item")?;
+    assert!(matches!(oversized_err, DvalinError::Storage(_)));
+    assert!(!cas.has_blob(&small_unwritten_id).await?);
+    assert_eq!(fs::read_dir(cas.tmp_dir())?.count(), 0);
     Ok(())
 }

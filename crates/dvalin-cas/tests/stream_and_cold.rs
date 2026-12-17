@@ -751,3 +751,41 @@ async fn s3_cold_store_local_mock_server_round_trip() -> TestResult {
     server_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn tiered_cas_batch_puts_propagate_to_cold_store() -> TestResult {
+    for policy in [
+        ColdWritePolicy::WriteThrough,
+        ColdWritePolicy::AsyncWriteBack,
+    ] {
+        let dir = tempfile::tempdir()?;
+        let cold = Arc::new(MemoryColdStore::new());
+        let cas = TieredCas::new(
+            LocalNvmeCas::new(LocalCasConfig::new(dir.path()))?,
+            Arc::clone(&cold) as Arc<dyn ColdStore>,
+            TieredCasConfig::new(policy),
+        );
+
+        let b1 = b"tiered-batch-blob-1".to_vec();
+        let b2 = b"tiered-batch-blob-2".to_vec();
+        let blob_ids = cas.put_blobs_batch(&[b1.clone(), b2.clone(), b1]).await?;
+        assert_eq!(blob_ids.len(), 3);
+        assert_eq!(blob_ids[0], blob_ids[2]);
+
+        let t1 = sample_tree(b"tiered-batch-tree-1")?;
+        let t2 = sample_tree(b"tiered-batch-tree-2")?;
+        let tree_ids = cas.put_trees_batch(&[t1.clone(), t2.clone(), t1]).await?;
+        assert_eq!(tree_ids.len(), 3);
+        assert_eq!(tree_ids[0], tree_ids[2]);
+
+        if policy == ColdWritePolicy::AsyncWriteBack {
+            cas.flush_offloads().await?;
+        }
+
+        assert!(cold.head_object(&ObjectId::Blob(blob_ids[0])).await?);
+        assert!(cold.head_object(&ObjectId::Blob(blob_ids[1])).await?);
+        assert!(cold.head_object(&ObjectId::Tree(tree_ids[0])).await?);
+        assert!(cold.head_object(&ObjectId::Tree(tree_ids[1])).await?);
+    }
+    Ok(())
+}

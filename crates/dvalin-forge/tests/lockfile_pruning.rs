@@ -12,7 +12,7 @@ use dvalin_core::{
     ActorId, BlobId, CanonicalPath, CasStore, ChangesetId, FileMode, LeafEntry, LeafKind, RefName,
     RepoId, TreeId, build_merkle_tree,
 };
-use dvalin_forge::action_cache::{ActionCache, ActionKeyInput};
+use dvalin_forge::action_cache::{ActionCache, ActionKeyInput, ExecutionRecord};
 use dvalin_forge::bisect::{BatchCommit, CasObjectLookup};
 use dvalin_forge::dispatcher::{
     DispatchSource, LocalFileQueue, WorkerDispatcher, WorkerDispatcherConfig,
@@ -1198,5 +1198,205 @@ importer = "packages/api"
         report.cache_hits >= 1,
         "expected ActionCache hit for unchanged `api` on c1 or `shared` on c2: {report:?}"
     );
+    Ok(())
+}
+
+fn pnpm_override_fixture(override_section: &str, sysinfo_ver: &str) -> String {
+    format!(
+        r"lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+{override_section}importers:
+  .:
+    dependencies: {{}}
+  packages/a:
+    dependencies:
+      '@opentelemetry/instrumentation':
+        specifier: ^0.52.0
+        version: 0.52.0
+  packages/b:
+    dependencies:
+      zod:
+        specifier: ^4.0.0
+        version: 4.0.0
+  packages/app:
+    dependencies: {{}}
+packages:
+  '@opentelemetry/instrumentation@0.52.0':
+    resolution: {{integrity: sha512-otel==}}
+  systeminformation@{sysinfo_ver}:
+    resolution: {{integrity: sha512-sysinfo-{sysinfo_ver}==}}
+  zod@4.0.0:
+    resolution: {{integrity: sha512-zod-4==}}
+snapshots:
+  '@opentelemetry/instrumentation@0.52.0':
+    dependencies:
+      systeminformation: {sysinfo_ver}
+  systeminformation@{sysinfo_ver}: {{}}
+  zod@4.0.0: {{}}
+"
+    )
+}
+
+async fn verify_override_pruning_and_action_cache(
+    base_lock: &str,
+    bumped_lock: &str,
+) -> TestResult {
+    let temp = TempDir::new()?;
+    let (cas, action_cache, _pool, _repo_id) = setup_forge_harness(&temp, "pnpm-override-repo")?;
+    let manifest = r#"
+[forge]
+toolchain_hash = "tc-override"
+[forge.lockfiles.pnpm]
+kind = "pnpm"
+path = "pnpm-lock.yaml"
+[targets.a]
+tier = "fast"
+sources = ["packages/a/**"]
+command = ["echo", "a"]
+[targets.a.lockfile]
+name = "pnpm"
+importer = "packages/a"
+[targets.b]
+tier = "fast"
+sources = ["packages/b/**"]
+command = ["echo", "b"]
+[targets.b.lockfile]
+name = "pnpm"
+importer = "packages/b"
+[targets.app]
+tier = "heavy"
+deps = ["a"]
+sources = ["packages/app/**"]
+command = ["echo", "app"]
+"#;
+    let graph = TargetGraph::from_toml_str(manifest)?;
+    let pruner = AffectedPruner::new(&graph);
+
+    let mut base_files = BTreeMap::from([
+        (
+            CanonicalPath::parse("dvalin.toml")?,
+            manifest.as_bytes().to_vec(),
+        ),
+        (
+            CanonicalPath::parse("pnpm-lock.yaml")?,
+            base_lock.as_bytes().to_vec(),
+        ),
+        (
+            CanonicalPath::parse("packages/a/index.ts")?,
+            b"export const a = 1;\n".to_vec(),
+        ),
+        (
+            CanonicalPath::parse("packages/b/index.ts")?,
+            b"export const b = 1;\n".to_vec(),
+        ),
+        (
+            CanonicalPath::parse("packages/app/index.ts")?,
+            b"export const app = 1;\n".to_vec(),
+        ),
+    ]);
+    let (base_tree, base_lookup) = commit_files(cas.as_ref(), &base_files).await?;
+    base_files.insert(
+        CanonicalPath::parse("pnpm-lock.yaml")?,
+        bumped_lock.as_bytes().to_vec(),
+    );
+    let (bumped_tree, bumped_lookup) = commit_files(cas.as_ref(), &base_files).await?;
+
+    let plan = pruner.prune_trees_with_blobs(
+        Some(&base_tree),
+        &bumped_tree,
+        &base_lookup,
+        &bumped_lookup,
+        &base_lookup,
+        &bumped_lookup,
+    )?;
+    assert_eq!(plan.direct_targets, vec!["a".to_owned()]);
+    assert_eq!(plan.affected_names(), vec!["a", "app"]);
+    assert!(!plan.contains_target("b"));
+
+    let base_inputs = pruner.all_target_input_digests_from_tree(&base_tree, &base_lookup)?;
+    let bumped_inputs = pruner.all_target_input_digests_from_tree(&bumped_tree, &bumped_lookup)?;
+    let base_imps =
+        pruner.resolve_lockfile_digests_from_tree(&base_tree, &base_lookup, &base_lookup)?;
+    let bumped_imps =
+        pruner.resolve_lockfile_digests_from_tree(&bumped_tree, &bumped_lookup, &bumped_lookup)?;
+    assert_ne!(base_imps["a"], bumped_imps["a"]);
+    assert_eq!(base_imps["b"], bumped_imps["b"]);
+
+    let make_key = |name: &str, input: blake3::Hash, imp: Option<BlobId>| {
+        ActionKeyInput::new(name, hash_to_blob_id(input), "tc-override", ["echo", name])
+            .with_importer_dep_digest(imp)
+            .compute_key()
+    };
+    let ws = temp.path().join("empty-ws");
+    std::fs::create_dir_all(&ws)?;
+    let empty_outputs: Vec<String> = Vec::new();
+    for (target, bytes) in [("a", b"ok-a".as_slice()), ("b", b"ok-b".as_slice())] {
+        let key = make_key(target, base_inputs[target], base_imps[target])?;
+        let _ = action_cache
+            .record_execution(ExecutionRecord::new(
+                key,
+                0,
+                bytes,
+                b"",
+                &ws,
+                &empty_outputs,
+                5,
+            ))
+            .await?;
+    }
+
+    let otel_bumped_key = make_key("a", bumped_inputs["a"], bumped_imps["a"])?;
+    let zod_bumped_key = make_key("b", bumped_inputs["b"], bumped_imps["b"])?;
+    assert!(action_cache.get(&otel_bumped_key).await?.is_none());
+    assert!(action_cache.get(&zod_bumped_key).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pnpm_override_only_invalidates_importers_using_overridden_package() -> TestResult {
+    let analyzer = PnpmLockfileAnalyzer;
+    let base_lock = pnpm_override_fixture("", "5.33.8");
+    let override_section = "overrides:\n  systeminformation: ^5.33.16\n";
+    let bumped_lock = pnpm_override_fixture(override_section, "5.33.18");
+    let unused_override = pnpm_override_fixture("overrides:\n  unused-pkg: ^9.0.0\n", "5.33.8");
+
+    let d_base = analyzer.analyze_importers(base_lock.as_bytes())?;
+    let d_bumped = analyzer.analyze_importers(bumped_lock.as_bytes())?;
+    let d_unused = analyzer.analyze_importers(unused_override.as_bytes())?;
+
+    // Bumping `systeminformation` via `overrides` invalidates `packages/a`, leaving `packages/b` identical.
+    assert_ne!(
+        d_base.digest_for(LockfileKind::Pnpm, "packages/a")?,
+        d_bumped.digest_for(LockfileKind::Pnpm, "packages/a")?
+    );
+    assert_eq!(
+        d_base.digest_for(LockfileKind::Pnpm, "packages/b")?,
+        d_bumped.digest_for(LockfileKind::Pnpm, "packages/b")?
+    );
+
+    // An override for an unrelated package leaves both importers' digests unchanged.
+    assert_eq!(
+        d_base.digest_for(LockfileKind::Pnpm, "packages/a")?,
+        d_unused.digest_for(LockfileKind::Pnpm, "packages/a")?
+    );
+    assert_eq!(
+        d_base.digest_for(LockfileKind::Pnpm, "packages/b")?,
+        d_unused.digest_for(LockfileKind::Pnpm, "packages/b")?
+    );
+
+    // CRLF (`\r\n`) lockfiles parse cleanly and produce identical per-importer digests to LF (`\n`).
+    for (lf_str, lf_map) in [(&base_lock, &d_base), (&bumped_lock, &d_bumped)] {
+        let crlf = lf_str.replace('\n', "\r\n");
+        let crlf_map = analyzer.analyze_importers(crlf.as_bytes())?;
+        for imp in [".", "packages/a", "packages/b", "packages/app"] {
+            assert_eq!(
+                lf_map.digest_for(LockfileKind::Pnpm, imp)?,
+                crlf_map.digest_for(LockfileKind::Pnpm, imp)?
+            );
+        }
+    }
+
+    verify_override_pruning_and_action_cache(&base_lock, &bumped_lock).await?;
     Ok(())
 }

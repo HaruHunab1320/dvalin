@@ -1,6 +1,6 @@
 //! `HTTP/2` + `rustls` transport router, listener loop, and `CAS` batch endpoints.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -1128,41 +1128,63 @@ struct PendingCasObject {
     data: Vec<u8>,
 }
 
-async fn persist_verified_object(
-    cas: &dyn CasStore,
-    id: ObjectId,
-    bytes: &[u8],
-) -> Result<bool, ServerError> {
-    match id {
+enum VerifiedCasPayload {
+    Blob(BlobId, Vec<u8>),
+    Tree(TreeId, Tree),
+}
+
+impl VerifiedCasPayload {
+    const fn id(&self) -> ObjectId {
+        match self {
+            Self::Blob(id, _) => ObjectId::Blob(*id),
+            Self::Tree(id, _) => ObjectId::Tree(*id),
+        }
+    }
+}
+
+fn finish_and_verify_cas_object(
+    pending_opt: Option<PendingCasObject>,
+    expected_id: ObjectId,
+) -> Result<VerifiedCasPayload, ServerError> {
+    let Some(pending) = pending_opt else {
+        return Err(ServerError::InvalidRequest(
+            "received CAS `EndOfObject` without an active object".to_owned(),
+        ));
+    };
+    if expected_id != pending.id {
+        return Err(ServerError::InvalidRequest(format!(
+            "CAS EndOfObject mismatch: expected {}, got {expected_id}",
+            pending.id
+        )));
+    }
+    let actual_size = u64::try_from(pending.data.len())
+        .map_err(|_| ServerError::InvalidRequest("object size exceeds u64::MAX".to_owned()))?;
+    if actual_size != pending.uncompressed_size {
+        return Err(ServerError::InvalidRequest(format!(
+            "CAS object size mismatch for {}: declared {}, received {actual_size}",
+            pending.id, pending.uncompressed_size
+        )));
+    }
+    match pending.id {
         ObjectId::Blob(expected_blob) => {
-            let actual = BlobId::hash_bytes(bytes);
+            let actual = BlobId::hash_bytes(&pending.data);
             if actual != expected_blob {
                 return Err(ServerError::HashMismatch {
                     expected: expected_blob.to_hex(),
                     actual: actual.to_hex(),
                 });
             }
-            if cas.has_blob(&expected_blob).await? {
-                return Ok(false);
-            }
-            let stored = cas.put_blob(bytes).await?;
-            if stored != expected_blob {
-                return Err(ServerError::HashMismatch {
-                    expected: expected_blob.to_hex(),
-                    actual: stored.to_hex(),
-                });
-            }
-            Ok(true)
+            Ok(VerifiedCasPayload::Blob(expected_blob, pending.data))
         }
         ObjectId::Tree(expected_tree) => {
-            let actual = TreeId::hash_canonical(bytes);
+            let actual = TreeId::hash_canonical(&pending.data);
             if actual != expected_tree {
                 return Err(ServerError::HashMismatch {
                     expected: expected_tree.to_hex(),
                     actual: actual.to_hex(),
                 });
             }
-            let tree = Tree::from_canonical_bytes(bytes)?;
+            let tree = Tree::from_canonical_bytes(&pending.data)?;
             let recomputed = tree.compute_id()?;
             if recomputed != expected_tree {
                 return Err(ServerError::HashMismatch {
@@ -1170,17 +1192,7 @@ async fn persist_verified_object(
                     actual: recomputed.to_hex(),
                 });
             }
-            if cas.has_object(&id).await? {
-                return Ok(false);
-            }
-            let stored = cas.put_tree(&tree).await?;
-            if stored != expected_tree {
-                return Err(ServerError::HashMismatch {
-                    expected: expected_tree.to_hex(),
-                    actual: stored.to_hex(),
-                });
-            }
-            Ok(true)
+            Ok(VerifiedCasPayload::Tree(expected_tree, tree))
         }
     }
 }
@@ -1222,44 +1234,15 @@ fn append_cas_chunk(
     Ok(())
 }
 
-async fn finish_pending_cas_object(
-    cas: &dyn CasStore,
-    pending_opt: Option<PendingCasObject>,
-    expected_id: ObjectId,
-) -> Result<bool, ServerError> {
-    let Some(pending) = pending_opt else {
-        return Err(ServerError::InvalidRequest(
-            "received CAS `EndOfObject` without an active object".to_owned(),
-        ));
-    };
-    if expected_id != pending.id {
-        return Err(ServerError::InvalidRequest(format!(
-            "CAS EndOfObject mismatch: expected {}, got {expected_id}",
-            pending.id
-        )));
-    }
-    let actual_size = u64::try_from(pending.data.len())
-        .map_err(|_| ServerError::InvalidRequest("object size exceeds u64::MAX".to_owned()))?;
-    if actual_size != pending.uncompressed_size {
-        return Err(ServerError::InvalidRequest(format!(
-            "CAS object size mismatch for {}: declared {}, received {actual_size}",
-            pending.id, pending.uncompressed_size
-        )));
-    }
-    persist_verified_object(cas, pending.id, &pending.data).await
-}
-
-async fn ingest_cas_frames(
-    cas: &dyn CasStore,
+fn parse_and_verify_cas_frames(
     frames: Vec<CasStreamFrame>,
-) -> Result<PutBatchResponse, ServerError> {
+) -> Result<(Vec<VerifiedCasPayload>, u64), ServerError> {
     let mut current: Option<PendingCasObject> = None;
     let mut objects_started = 0_usize;
     let mut completed_count = 0_u64;
     let mut saw_done = false;
     let mut bytes_received = 0_u64;
-    let mut stored = Vec::new();
-    let mut deduplicated = Vec::new();
+    let mut verified = Vec::new();
     let max_obj_bytes = u64::try_from(MAX_REQUEST_BODY_BYTES).unwrap_or(u64::MAX);
 
     for frame in frames {
@@ -1317,11 +1300,7 @@ async fn ingest_cas_frames(
                 &mut bytes_received,
             )?,
             CasStreamFrame::EndOfObject { id } => {
-                if finish_pending_cas_object(cas, current.take(), id).await? {
-                    stored.push(id);
-                } else {
-                    deduplicated.push(id);
-                }
+                verified.push(finish_and_verify_cas_object(current.take(), id)?);
                 completed_count = completed_count.saturating_add(1);
             }
             CasStreamFrame::Done { object_count } => {
@@ -1345,6 +1324,81 @@ async fn ingest_cas_frames(
             "unterminated CAS object stream: missing `EndOfObject`".to_owned(),
         ));
     }
+
+    Ok((verified, bytes_received))
+}
+
+async fn persist_missing_verified_objects(
+    cas: &dyn CasStore,
+    verified: Vec<VerifiedCasPayload>,
+) -> Result<(Vec<ObjectId>, Vec<ObjectId>), ServerError> {
+    if verified.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let all_ids: Vec<ObjectId> = verified.iter().map(VerifiedCasPayload::id).collect();
+    let existing_flags = cas.has_many(&all_ids).await?;
+
+    let mut stored = Vec::new();
+    let mut deduplicated = Vec::new();
+    let mut seen_new = HashSet::with_capacity(verified.len());
+    let mut expected_blobs = Vec::new();
+    let mut blob_payloads = Vec::new();
+    let mut expected_trees = Vec::new();
+    let mut tree_values = Vec::new();
+
+    for (item, already_present) in verified.into_iter().zip(existing_flags) {
+        let obj_id = item.id();
+        if already_present || !seen_new.insert(obj_id) {
+            deduplicated.push(obj_id);
+            continue;
+        }
+        stored.push(obj_id);
+        match item {
+            VerifiedCasPayload::Blob(id, bytes) => {
+                expected_blobs.push(id);
+                blob_payloads.push(bytes);
+            }
+            VerifiedCasPayload::Tree(id, tree) => {
+                expected_trees.push(id);
+                tree_values.push(tree);
+            }
+        }
+    }
+
+    if !blob_payloads.is_empty() {
+        let stored_blobs = cas.put_blobs_batch(&blob_payloads).await?;
+        for (expected, actual) in expected_blobs.into_iter().zip(stored_blobs) {
+            if actual != expected {
+                return Err(ServerError::HashMismatch {
+                    expected: expected.to_hex(),
+                    actual: actual.to_hex(),
+                });
+            }
+        }
+    }
+
+    if !tree_values.is_empty() {
+        let stored_trees = cas.put_trees_batch(&tree_values).await?;
+        for (expected, actual) in expected_trees.into_iter().zip(stored_trees) {
+            if actual != expected {
+                return Err(ServerError::HashMismatch {
+                    expected: expected.to_hex(),
+                    actual: actual.to_hex(),
+                });
+            }
+        }
+    }
+
+    Ok((stored, deduplicated))
+}
+
+async fn ingest_cas_frames(
+    cas: &dyn CasStore,
+    frames: Vec<CasStreamFrame>,
+) -> Result<PutBatchResponse, ServerError> {
+    let (verified, bytes_received) = parse_and_verify_cas_frames(frames)?;
+    let (stored, deduplicated) = persist_missing_verified_objects(cas, verified).await?;
 
     Ok(PutBatchResponse {
         stored,

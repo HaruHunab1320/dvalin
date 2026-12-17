@@ -32,7 +32,6 @@ impl LockfileAnalyzer for PnpmLockfileAnalyzer {
         let settings = root.get("settings");
         let pnpmfile_checksum = root.get("pnpmfileChecksum");
         let pkg_ext_checksum = root.get("packageExtensionsChecksum");
-        let overrides = root.get("overrides");
         let patched_deps = optional_map_section(root, "patchedDependencies")?;
         let packages = optional_map_section(root, "packages")?;
         let snapshots = optional_map_section(root, "snapshots")?;
@@ -45,7 +44,6 @@ impl LockfileAnalyzer for PnpmLockfileAnalyzer {
             settings,
             pnpmfile_checksum,
             pkg_ext_checksum,
-            overrides,
             patched_deps,
             packages,
             snapshots,
@@ -91,7 +89,6 @@ struct PnpmContext<'a> {
     settings: Option<&'a YamlValue>,
     pnpmfile_checksum: Option<&'a YamlValue>,
     pkg_ext_checksum: Option<&'a YamlValue>,
-    overrides: Option<&'a YamlValue>,
     patched_deps: Option<&'a BTreeMap<String, YamlValue>>,
     packages: Option<&'a BTreeMap<String, YamlValue>>,
     snapshots: Option<&'a BTreeMap<String, YamlValue>>,
@@ -225,7 +222,6 @@ impl<'a> PnpmContext<'a> {
         push_opt_yaml(encoder, self.settings);
         push_opt_yaml(encoder, self.pnpmfile_checksum);
         push_opt_yaml(encoder, self.pkg_ext_checksum);
-        push_opt_yaml(encoder, self.overrides);
 
         encoder.push_usize(visited_importers.len());
         for (imp_id, edges) in visited_importers {

@@ -101,6 +101,24 @@ pub trait CasStore: Send + Sync {
     /// Returns [`DvalinError::Storage`](crate::DvalinError::Storage) on I/O failure.
     async fn put_blob(&self, data: &[u8]) -> Result<BlobId>;
 
+    /// Stores multiple raw blobs, returning matching positional [`BlobId`] digests.
+    ///
+    /// Implementations may execute writes concurrently and deduplicate parent-directory
+    /// durability flushes while preserving strict crash safety. Default implementation falls back
+    /// sequentially to [`CasStore::put_blob`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvalinError::Storage`](crate::DvalinError::Storage) on size limit violations or
+    /// I/O failures.
+    async fn put_blobs_batch(&self, blobs: &[Vec<u8>]) -> Result<Vec<BlobId>> {
+        let mut ids = Vec::with_capacity(blobs.len());
+        for blob in blobs {
+            ids.push(self.put_blob(blob).await?);
+        }
+        Ok(ids)
+    }
+
     /// Reads and verifies raw file bytes for `id`.
     ///
     /// # Errors
@@ -124,6 +142,25 @@ pub trait CasStore: Send + Sync {
     /// Returns [`DvalinError::Serialization`](crate::DvalinError::Serialization) or
     /// [`DvalinError::Storage`](crate::DvalinError::Storage) on failure.
     async fn put_tree(&self, tree: &Tree) -> Result<TreeId>;
+
+    /// Encodes and stores multiple canonical [`Tree`] objects, returning matching positional
+    /// [`TreeId`] digests.
+    ///
+    /// Implementations may execute writes concurrently and deduplicate parent-directory
+    /// durability flushes while preserving strict crash safety. Default implementation falls back
+    /// sequentially to [`CasStore::put_tree`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvalinError::Serialization`](crate::DvalinError::Serialization) or
+    /// [`DvalinError::Storage`](crate::DvalinError::Storage) on failure.
+    async fn put_trees_batch(&self, trees: &[Tree]) -> Result<Vec<TreeId>> {
+        let mut ids = Vec::with_capacity(trees.len());
+        for tree in trees {
+            ids.push(self.put_tree(tree).await?);
+        }
+        Ok(ids)
+    }
 
     /// Fetches and decodes a canonical directory [`Tree`] by [`TreeId`].
     ///

@@ -26,6 +26,9 @@ thiserror.workspace = true
 tokio.workspace = true
 zstd.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 

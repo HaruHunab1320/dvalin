@@ -718,6 +718,18 @@ impl CasStore for TieredCas {
         Ok(id)
     }
 
+    async fn put_blobs_batch(&self, blobs: &[Vec<u8>]) -> dvalin_core::Result<Vec<BlobId>> {
+        let ids = self.local.put_blobs_batch(blobs).await?;
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in &ids {
+            let obj_id = ObjectId::Blob(id);
+            if seen.insert(obj_id) {
+                self.propagate_write(obj_id).await?;
+            }
+        }
+        Ok(ids)
+    }
+
     async fn get_blob(&self, id: &BlobId) -> dvalin_core::Result<Vec<u8>> {
         match self.local.get_blob(id).await {
             Ok(bytes) => Ok(bytes),
@@ -737,6 +749,18 @@ impl CasStore for TieredCas {
         let id = self.local.put_tree(tree).await?;
         self.propagate_write(ObjectId::Tree(id)).await?;
         Ok(id)
+    }
+
+    async fn put_trees_batch(&self, trees: &[Tree]) -> dvalin_core::Result<Vec<TreeId>> {
+        let ids = self.local.put_trees_batch(trees).await?;
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for &id in &ids {
+            let obj_id = ObjectId::Tree(id);
+            if seen.insert(obj_id) {
+                self.propagate_write(obj_id).await?;
+            }
+        }
+        Ok(ids)
     }
 
     async fn get_tree(&self, id: &TreeId) -> dvalin_core::Result<Tree> {
