@@ -298,6 +298,40 @@ dvalind restore \
 
 ---
 
+## 9. Migrate an Existing Git Repository & Export Mirror (`import-git` / `mirror-git`)
+
+Import an existing Git repository directly into `dvalind` (`cas/` + `meta.db`) using fast incremental delta streaming (`--delta`, enabled by default):
+
+```sh
+dvalind import-git \
+  --repo migrated-app \
+  --source /path/to/existing-git-repo \
+  --data-dir /tmp/dvalin-quickstart/server/data \
+  --delta \
+  --json
+```
+
+Useful import flags:
+- `--refs <REF,...>` — repeatable or comma-delimited Git refs/ranges (defaults to all refs)
+- `--max-commits <N>` — bound history import depth to the latest `N` commits per ref
+- `--full-tree` — force `git fast-export --full-tree` emission instead of `--delta` (`conflicts_with = --delta`)
+- `--submodules <reject|skip|record-marker>` — control `160000` gitlink entries (defaults to `reject`)
+
+Export landed Dvalin changesets incrementally back to a local Git repository (and optional bare/remote target via `--remote`) using `dvalind mirror-git`:
+
+```sh
+dvalind mirror-git \
+  --repo migrated-app \
+  --target /tmp/dvalin-quickstart/migrated-mirror.git \
+  --data-dir /tmp/dvalin-quickstart/server/data \
+  --json
+```
+
+- By default, watermarks persist atomically to `<data-dir>/mirrors/<repo>.watermark.json` (override with `--watermark <PATH>`), making repeated `mirror-git` runs idempotent.
+- Both `import-git` and `mirror-git` record persistent `admin.git_import` and `admin.git_mirror` events in `audit_log` and preserve `repo_owns_objects` ownership records for CAS garbage collection.
+
+---
+
 ## Clean Up
 
 ```sh

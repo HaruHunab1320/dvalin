@@ -1005,3 +1005,243 @@ async fn submodule_gitlink_policy_reject_skip_and_record_marker() -> Result<(), 
 
     Ok(())
 }
+
+fn build_hundred_file_multi_commit_repo(repo: &Path) -> Result<Vec<String>, BoxError> {
+    init_git_repo_with_identity(repo)?;
+    let mut paths = Vec::with_capacity(100);
+    for idx in 0..100 {
+        let dir = repo.join(format!("pkg_{:02}", idx / 10));
+        fs::create_dir_all(&dir)?;
+        let rel = format!("pkg_{:02}/file_{:02}.bin", idx / 10, idx % 10);
+        let payload = deterministic_payload(u8::try_from(idx).unwrap_or(0), 2048);
+        fs::write(repo.join(&rel), payload)?;
+        paths.push(rel);
+    }
+    run_git(repo, &["add", "-A"])?;
+    run_git(repo, &["commit", "-m", "commit 1: seed 100 files"])?;
+    run_git(repo, &["branch", "legacy-base", "HEAD"])?;
+    run_git(repo, &["tag", "v0.1", "HEAD"])?;
+
+    for step in 2..=25 {
+        let idx = (step * 7) % 100;
+        let rel = &paths[idx];
+        let payload = deterministic_payload(u8::try_from(step + 100).unwrap_or(0), 2048);
+        fs::write(repo.join(rel), payload)?;
+        run_git(repo, &["add", rel])?;
+        run_git(
+            repo,
+            &["commit", "-m", &format!("commit {step}: update {rel}")],
+        )?;
+    }
+
+    Ok(paths)
+}
+
+async fn run_import_timed(
+    root: &Path,
+    repo: &RepoId,
+    src_git: &Path,
+    full_tree: bool,
+    max_commits: Option<usize>,
+    refs: Vec<String>,
+) -> Result<
+    (
+        dvalin_git_bridge::ImportReport,
+        Arc<SqliteMetadataStore>,
+        Duration,
+    ),
+    BoxError,
+> {
+    let (cas, store) = open_test_stores(root).await?;
+    let mut cfg = GitImportConfig::new(repo.clone(), src_git)
+        .with_full_tree(full_tree)
+        .with_max_commits(max_commits);
+    if !refs.is_empty() {
+        cfg = cfg.with_refs(refs);
+    }
+    let importer = GitImporter::new(cas, store.clone());
+    let start = std::time::Instant::now();
+    let report = importer.import(&cfg).await?;
+    let elapsed = start.elapsed();
+    Ok((report, store, elapsed))
+}
+
+#[tokio::test]
+async fn delta_import_matches_full_tree_and_handles_bounded_window() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let src_git = tmp.path().join("bench_100_files");
+    let _paths = build_hundred_file_multi_commit_repo(&src_git)?;
+    let repo = RepoId::parse("delta-parity-100")?;
+
+    let (delta_rep, delta_store, delta_dur) = run_import_timed(
+        &tmp.path().join("delta"),
+        &repo,
+        &src_git,
+        false,
+        None,
+        Vec::new(),
+    )
+    .await?;
+    let (full_rep, full_store, full_dur) = run_import_timed(
+        &tmp.path().join("full"),
+        &repo,
+        &src_git,
+        true,
+        None,
+        Vec::new(),
+    )
+    .await?;
+
+    assert_eq!(delta_rep.commits_imported, 25);
+    assert_eq!(full_rep.commits_imported, 25);
+    assert_eq!(delta_rep.blobs_stored, full_rep.blobs_stored);
+    assert_eq!(delta_rep.trees_stored, full_rep.trees_stored);
+    assert_eq!(delta_rep.head_changeset, full_rep.head_changeset);
+    assert_eq!(delta_rep.imported_refs, full_rep.imported_refs);
+
+    let head = delta_rep.head_changeset.ok_or("missing head changeset")?;
+    let delta_hist = delta_store.log_history(&repo, &head, 30).await?;
+    let full_hist = full_store.log_history(&repo, &head, 30).await?;
+    assert_eq!(delta_hist.len(), 25);
+    assert_eq!(full_hist.len(), 25);
+    for (d_item, f_item) in delta_hist.iter().zip(full_hist.iter()) {
+        assert_eq!(d_item.changeset.tree, f_item.changeset.tree);
+        assert_eq!(d_item.changeset.id, f_item.changeset.id);
+    }
+    assert_eq!(
+        delta_store
+            .repo_owns_objects(&repo, &[ObjectId::Tree(delta_hist[0].changeset.tree)])
+            .await?,
+        vec![true]
+    );
+
+    // Bounded `--max-commits 5` (including older branch/tag outside the window)
+    let (b_delta_rep, b_delta_store, _) = run_import_timed(
+        &tmp.path().join("b_delta"),
+        &repo,
+        &src_git,
+        false,
+        Some(5),
+        Vec::new(),
+    )
+    .await?;
+    let (b_full_rep, b_full_store, _) = run_import_timed(
+        &tmp.path().join("b_full"),
+        &repo,
+        &src_git,
+        true,
+        Some(5),
+        Vec::new(),
+    )
+    .await?;
+
+    assert_eq!(b_delta_rep.commits_imported, 5);
+    assert_eq!(b_full_rep.commits_imported, 5);
+    let b_delta_head = b_delta_rep
+        .head_changeset
+        .ok_or("missing bounded delta head")?;
+    let b_full_head = b_full_rep
+        .head_changeset
+        .ok_or("missing bounded full head")?;
+    let b_delta_hist = b_delta_store.log_history(&repo, &b_delta_head, 10).await?;
+    let b_full_hist = b_full_store.log_history(&repo, &b_full_head, 10).await?;
+    assert_eq!(b_delta_hist.len(), 5);
+    assert_eq!(b_full_hist.len(), 5);
+    assert_eq!(b_delta_hist[0].changeset.tree, full_hist[0].changeset.tree);
+    for (d_item, f_item) in b_delta_hist.iter().zip(b_full_hist.iter()) {
+        assert_eq!(d_item.changeset.tree, f_item.changeset.tree);
+        assert_eq!(d_item.changeset.id, f_item.changeset.id);
+    }
+
+    println!(
+        "[bench-git-import] commits={} files=100 delta_ms={:.2} full_tree_ms={:.2} speedup={:.2}x",
+        delta_rep.commits_imported,
+        delta_dur.as_secs_f64() * 1000.0,
+        full_dur.as_secs_f64() * 1000.0,
+        full_dur.as_secs_f64() / delta_dur.as_secs_f64().max(1e-9),
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn delta_import_preserves_incremental_ops_merges_and_submodules() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let src_git = tmp.path().join("delta_ops");
+    let _shas = build_source_git_history(&src_git)?;
+
+    // Exercise rename, chmod, branch, merge, and delete under delta mode
+    run_git(&src_git, &["checkout", "-b", "feat"])?;
+    fs::write(src_git.join("feat.txt"), b"feature work\n")?;
+    run_git(&src_git, &["add", "feat.txt"])?;
+    run_git(&src_git, &["commit", "-m", "feat commit"])?;
+
+    run_git(&src_git, &["checkout", "main"])?;
+    set_mode(&src_git.join("bin/toggle.sh"), 0o755)?;
+    run_git(
+        &src_git,
+        &["mv", "nested/dir/config.toml", "nested/dir/moved.toml"],
+    )?;
+    run_git(&src_git, &["add", "-A"])?;
+    run_git(&src_git, &["commit", "-m", "chmod and rename"])?;
+    run_git(&src_git, &["merge", "--no-ff", "feat", "-m", "merge feat"])?;
+
+    let repo = RepoId::parse("delta-ops-repo")?;
+    let (delta_rep, delta_store, _) = run_import_timed(
+        &tmp.path().join("ops_d"),
+        &repo,
+        &src_git,
+        false,
+        None,
+        Vec::new(),
+    )
+    .await?;
+    let (full_rep, full_store, _) = run_import_timed(
+        &tmp.path().join("ops_f"),
+        &repo,
+        &src_git,
+        true,
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(delta_rep.commits_imported, full_rep.commits_imported);
+    assert_eq!(delta_rep.blobs_stored, full_rep.blobs_stored);
+    assert_eq!(delta_rep.head_changeset, full_rep.head_changeset);
+    let head = delta_rep.head_changeset.ok_or("missing ops head")?;
+    let delta_hist = delta_store.log_history(&repo, &head, 15).await?;
+    let full_hist = full_store.log_history(&repo, &head, 15).await?;
+    assert_eq!(delta_hist.len(), full_hist.len());
+    for (d_item, f_item) in delta_hist.iter().zip(full_hist.iter()) {
+        assert_eq!(d_item.changeset.tree, f_item.changeset.tree);
+        assert_eq!(d_item.changeset.id, f_item.changeset.id);
+    }
+
+    let (sub_repo, _) = build_submodule_test_repo(&tmp.path().join("sub_src"))?;
+    let sub_id = RepoId::parse("delta-sub-repo")?;
+    for (label, policy) in [
+        ("skip", SubmodulePolicy::Skip),
+        ("marker", SubmodulePolicy::RecordMarker),
+    ] {
+        let (d_cas, d_store) = open_test_stores(&tmp.path().join(format!("{label}_d"))).await?;
+        let (f_cas, f_store) = open_test_stores(&tmp.path().join(format!("{label}_f"))).await?;
+        let d_rep = GitImporter::new(d_cas, d_store.clone())
+            .import(
+                &GitImportConfig::new(sub_id.clone(), &sub_repo)
+                    .with_full_tree(false)
+                    .with_submodule_policy(policy),
+            )
+            .await?;
+        let f_rep = GitImporter::new(f_cas, f_store.clone())
+            .import(
+                &GitImportConfig::new(sub_id.clone(), &sub_repo)
+                    .with_full_tree(true)
+                    .with_submodule_policy(policy),
+            )
+            .await?;
+        assert_eq!(d_rep.head_changeset, f_rep.head_changeset);
+        assert_eq!(d_rep.blobs_stored, f_rep.blobs_stored);
+    }
+
+    Ok(())
+}

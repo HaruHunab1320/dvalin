@@ -345,19 +345,30 @@ impl GitImporter {
         let header = parse_commit_header(reader).await?;
         let body = self.parse_commit_body(reader, config, state).await?;
 
-        let (parents, primary_parent) = resolve_commit_parents(
+        let resolved = resolve_commit_parents(
             &ref_name,
             body.from_refish.as_deref(),
             &body.merge_refishes,
             body.has_deleteall,
             state,
             reader.line(),
-        )?;
+        )
+        .await?;
 
         let (mut leaves, mut skipped_submodules) = if body.has_deleteall {
+            if let Some(ref external_oid) = resolved.external_from_oid
+                && let Some(repo_path) = state.source_repo
+            {
+                verify_git_commit_exists(repo_path, external_oid).await?;
+            }
             (BTreeMap::new(), HashSet::new())
-        } else if let Some(ref parent) = primary_parent {
+        } else if let Some(ref parent) = resolved.primary_parent {
             (parent.leaves.clone(), parent.skipped_submodules.clone())
+        } else if let Some(ref external_oid) = resolved.external_from_oid {
+            let seeded = self
+                .resolve_external_parent_tree(external_oid, config.submodule_policy, state)
+                .await?;
+            (seeded.leaves, seeded.skipped_submodules)
         } else {
             (BTreeMap::new(), HashSet::new())
         };
@@ -374,7 +385,7 @@ impl GitImporter {
         }
 
         let empty_trees = BTreeMap::new();
-        let deltas = match &primary_parent {
+        let deltas = match &resolved.primary_parent {
             Some(parent) => diff_trees(
                 Some(&parent.snapshot.root),
                 Some(&snapshot.root),
@@ -385,7 +396,7 @@ impl GitImporter {
         };
 
         let changeset =
-            build_imported_changeset(&config.repo, &header, parents, &snapshot, deltas)?;
+            build_imported_changeset(&config.repo, &header, resolved.parents, &snapshot, deltas)?;
         let _stored = self.metadata.append_changeset(&changeset).await?;
 
         record_imported_commit(
@@ -713,6 +724,189 @@ impl GitImporter {
         })
     }
 
+    async fn resolve_external_parent_tree(
+        &self,
+        oid: &str,
+        submodule_policy: SubmodulePolicy,
+        state: &mut ImportState<'_>,
+    ) -> Result<SeededGitTree> {
+        if let Some(cached) = state.external_trees_by_oid.get(oid) {
+            return Ok(cached.clone());
+        }
+        let Some(source_repo) = state.source_repo else {
+            return Err(GitBridgeError::Translation(format!(
+                "missing source repository to resolve external parent `{oid}`"
+            )));
+        };
+        let seeded = self
+            .read_git_tree_at_commit(source_repo, oid, submodule_policy, state)
+            .await?;
+        state
+            .external_trees_by_oid
+            .insert(oid.to_owned(), seeded.clone());
+        Ok(seeded)
+    }
+
+    async fn read_git_tree_at_commit(
+        &self,
+        source_repo: &Path,
+        oid: &str,
+        submodule_policy: SubmodulePolicy,
+        state: &mut ImportState<'_>,
+    ) -> Result<SeededGitTree> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(source_repo)
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "ls-tree",
+                "-r",
+                "-z",
+                "--full-tree",
+                oid,
+            ])
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(GitBridgeError::GitCommand {
+                command: format!("git ls-tree -r -z --full-tree {oid}"),
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        let mut leaves = BTreeMap::new();
+        let mut skipped_submodules = HashSet::new();
+
+        for raw_record in output.stdout.split(|&b| b == b'\0') {
+            if raw_record.is_empty() {
+                continue;
+            }
+            self.apply_ls_tree_record(
+                source_repo,
+                oid,
+                raw_record,
+                submodule_policy,
+                &mut leaves,
+                &mut skipped_submodules,
+                state,
+            )
+            .await?;
+        }
+
+        Ok(SeededGitTree {
+            leaves,
+            skipped_submodules,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_ls_tree_record(
+        &self,
+        source_repo: &Path,
+        commit_oid: &str,
+        raw_record: &[u8],
+        submodule_policy: SubmodulePolicy,
+        leaves: &mut BTreeMap<CanonicalPath, LeafEntry>,
+        skipped_submodules: &mut HashSet<CanonicalPath>,
+        state: &mut ImportState<'_>,
+    ) -> Result<()> {
+        let (mode_raw, obj_type, obj_oid, path) = parse_ls_tree_record(commit_oid, raw_record)?;
+        match parse_git_file_mode(mode_raw, &path)? {
+            ParsedGitMode::Submodule => {
+                if obj_type != "commit" {
+                    return Err(GitBridgeError::Translation(format!(
+                        "expected `commit` object for submodule `{path}`, got `{obj_type}`"
+                    )));
+                }
+                self.apply_ls_tree_submodule(
+                    commit_oid,
+                    submodule_policy,
+                    obj_oid,
+                    path,
+                    leaves,
+                    skipped_submodules,
+                    state,
+                )
+                .await
+            }
+            ParsedGitMode::File(file_mode) => {
+                if obj_type != "blob" {
+                    return Err(GitBridgeError::Translation(format!(
+                        "expected `blob` object for file `{path}`, got `{obj_type}`"
+                    )));
+                }
+                let stored = if let Some(cached) = state.blobs_by_oid.get(obj_oid) {
+                    cached.clone()
+                } else {
+                    let raw = read_git_blob_fallback(source_repo, obj_oid).await?;
+                    let stored = self.persist_blob(&raw, state).await?;
+                    state
+                        .blobs_by_oid
+                        .insert(obj_oid.to_owned(), stored.clone());
+                    stored
+                };
+                clear_conflicting_paths(leaves, &path);
+                remove_skipped_submodules_conflicting(skipped_submodules, &path);
+                skipped_submodules.remove(&path);
+                let leaf = self
+                    .build_leaf_entry(path.clone(), file_mode, &stored)
+                    .await?;
+                leaves.insert(path, leaf);
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_ls_tree_submodule(
+        &self,
+        commit_oid: &str,
+        submodule_policy: SubmodulePolicy,
+        obj_oid: &str,
+        path: CanonicalPath,
+        leaves: &mut BTreeMap<CanonicalPath, LeafEntry>,
+        skipped_submodules: &mut HashSet<CanonicalPath>,
+        state: &mut ImportState<'_>,
+    ) -> Result<()> {
+        match submodule_policy {
+            SubmodulePolicy::Reject => Err(GitBridgeError::UnsupportedFileMode {
+                mode: "160000".to_owned(),
+                path: path.to_string(),
+            }),
+            SubmodulePolicy::Skip => {
+                remove_path_or_conflicting(leaves, &path);
+                remove_skipped_submodules_conflicting(skipped_submodules, &path);
+                skipped_submodules.insert(path);
+                Ok(())
+            }
+            SubmodulePolicy::RecordMarker => {
+                let sub_oid = obj_oid.trim();
+                if sub_oid.is_empty() {
+                    return Err(GitBridgeError::Translation(format!(
+                        "empty submodule OID at `{path}` in commit `{commit_oid}`"
+                    )));
+                }
+                let marker = format!("submodule-commit:{sub_oid}\n");
+                let stored = self.persist_blob(marker.as_bytes(), state).await?;
+                clear_conflicting_paths(leaves, &path);
+                remove_skipped_submodules_conflicting(skipped_submodules, &path);
+                skipped_submodules.remove(&path);
+                let leaf = LeafEntry::new(
+                    path.clone(),
+                    FileMode::Regular,
+                    LeafKind::Blob {
+                        id: stored.id,
+                        size: stored.size,
+                    },
+                )?;
+                leaves.insert(path, leaf);
+                Ok(())
+            }
+        }
+    }
+
     async fn commit_imported_refs(
         &self,
         repo: &RepoId,
@@ -747,6 +941,18 @@ struct StoredBlob {
 }
 
 #[derive(Clone)]
+struct SeededGitTree {
+    leaves: BTreeMap<CanonicalPath, LeafEntry>,
+    skipped_submodules: HashSet<CanonicalPath>,
+}
+
+struct ResolvedCommitParents {
+    parents: Vec<ChangesetId>,
+    primary_parent: Option<Arc<ImportedCommit>>,
+    external_from_oid: Option<String>,
+}
+
+#[derive(Clone)]
 struct ImportedCommit {
     id: ChangesetId,
     leaves: BTreeMap<CanonicalPath, LeafEntry>,
@@ -769,6 +975,7 @@ struct ImportState<'a> {
     commits_by_mark: HashMap<u64, Arc<ImportedCommit>>,
     commits_by_oid: HashMap<String, Arc<ImportedCommit>>,
     commits_by_ref: HashMap<RefName, Arc<ImportedCommit>>,
+    external_trees_by_oid: HashMap<String, SeededGitTree>,
     reset_refs: HashSet<RefName>,
     ref_targets: BTreeMap<RefName, ChangesetId>,
     git_commit_map: BTreeMap<String, ChangesetId>,
@@ -790,6 +997,7 @@ impl<'a> ImportState<'a> {
             commits_by_mark: HashMap::new(),
             commits_by_oid: HashMap::new(),
             commits_by_ref: HashMap::new(),
+            external_trees_by_oid: HashMap::new(),
             reset_refs: HashSet::new(),
             ref_targets: BTreeMap::new(),
             git_commit_map: BTreeMap::new(),
@@ -1189,6 +1397,68 @@ async fn resolve_git_head_info(source_repo: &Path) -> GitHeadInfo {
     }
 }
 
+fn parse_ls_tree_record<'a>(
+    commit_oid: &str,
+    raw_record: &'a [u8],
+) -> Result<(&'a str, &'a str, &'a str, CanonicalPath)> {
+    let record = std::str::from_utf8(raw_record).map_err(|err| {
+        GitBridgeError::Translation(format!(
+            "non-UTF-8 entry in `git ls-tree` output for `{commit_oid}`: {err}"
+        ))
+    })?;
+    let (meta, raw_path) = record.split_once('\t').ok_or_else(|| {
+        GitBridgeError::Translation(format!(
+            "malformed `git ls-tree` record `{record}` for `{commit_oid}`"
+        ))
+    })?;
+    let mut meta_parts = meta.split_whitespace();
+    let mode_raw = meta_parts.next().ok_or_else(|| {
+        GitBridgeError::Translation(format!("missing mode in `git ls-tree` record `{record}`"))
+    })?;
+    let obj_type = meta_parts.next().ok_or_else(|| {
+        GitBridgeError::Translation(format!(
+            "missing object type in `git ls-tree` record `{record}`"
+        ))
+    })?;
+    let obj_oid = meta_parts.next().ok_or_else(|| {
+        GitBridgeError::Translation(format!(
+            "missing object OID in `git ls-tree` record `{record}`"
+        ))
+    })?;
+    let path = CanonicalPath::parse(raw_path)?;
+    Ok((mode_raw, obj_type, obj_oid, path))
+}
+
+async fn verify_git_commit_exists(source_repo: &Path, oid: &str) -> Result<()> {
+    let spec = format!("{oid}^{{commit}}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(source_repo)
+        .args(["cat-file", "-e", &spec])
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(GitBridgeError::GitCommand {
+            command: format!("git cat-file -e {spec}"),
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn is_null_git_oid(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.bytes().all(|b| b == b'0')
+}
+
+fn is_non_null_git_oid(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.len() == 40 || trimmed.len() == 64)
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && !trimmed.bytes().all(|b| b == b'0')
+}
+
 async fn read_git_blob_fallback(source_repo: &Path, oid: &str) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
@@ -1277,10 +1547,29 @@ async fn parse_reset<R: AsyncBufRead + Unpin>(
     }
 
     if let Some(refish) = from_refish {
-        let target = lookup_commit(&refish, state, reader.line())?.clone();
-        state.ref_targets.insert(ref_name.clone(), target.id);
-        state.commits_by_ref.insert(ref_name.clone(), target);
-        state.reset_refs.remove(&ref_name);
+        if is_null_git_oid(&refish) {
+            state.commits_by_ref.remove(&ref_name);
+            state.ref_targets.remove(&ref_name);
+            state.reset_refs.insert(ref_name);
+        } else {
+            match lookup_commit(&refish, state, reader.line()) {
+                Ok(target) => {
+                    let target = target.clone();
+                    state.ref_targets.insert(ref_name.clone(), target.id);
+                    state.commits_by_ref.insert(ref_name.clone(), target);
+                    state.reset_refs.remove(&ref_name);
+                }
+                Err(_) if state.source_repo.is_some() && is_non_null_git_oid(&refish) => {
+                    if let Some(repo_path) = state.source_repo {
+                        verify_git_commit_exists(repo_path, refish.trim()).await?;
+                    }
+                    state.commits_by_ref.remove(&ref_name);
+                    state.ref_targets.remove(&ref_name);
+                    state.reset_refs.insert(ref_name);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     } else {
         state.commits_by_ref.remove(&ref_name);
         state.ref_targets.remove(&ref_name);
@@ -1333,20 +1622,26 @@ async fn parse_tag<R: AsyncBufRead + Unpin>(
     Ok(())
 }
 
-fn resolve_commit_parents(
+async fn resolve_commit_parents(
     ref_name: &RefName,
     from_refish: Option<&str>,
     merge_refishes: &[String],
     has_deleteall: bool,
     state: &ImportState<'_>,
     line: usize,
-) -> Result<(Vec<ChangesetId>, Option<Arc<ImportedCommit>>)> {
-    let primary_parent = if let Some(refish) = from_refish {
-        Some(Arc::clone(lookup_commit(refish, state, line)?))
+) -> Result<ResolvedCommitParents> {
+    let (primary_parent, external_from_oid) = if let Some(refish) = from_refish {
+        match lookup_commit(refish, state, line) {
+            Ok(commit) => (Some(Arc::clone(commit)), None),
+            Err(_) if state.source_repo.is_some() && is_non_null_git_oid(refish) => {
+                (None, Some(refish.trim().to_owned()))
+            }
+            Err(err) => return Err(err),
+        }
     } else if !has_deleteall && !state.reset_refs.contains(ref_name) {
-        state.commits_by_ref.get(ref_name).map(Arc::clone)
+        (state.commits_by_ref.get(ref_name).map(Arc::clone), None)
     } else {
-        None
+        (None, None)
     };
 
     let mut parents = Vec::new();
@@ -1354,11 +1649,22 @@ fn resolve_commit_parents(
         parents.push(parent.id);
     }
     for merge_refish in merge_refishes {
-        let merge_parent = lookup_commit(merge_refish, state, line)?;
-        parents.push(merge_parent.id);
+        match lookup_commit(merge_refish, state, line) {
+            Ok(merge_parent) => parents.push(merge_parent.id),
+            Err(_) if state.source_repo.is_some() && is_non_null_git_oid(merge_refish) => {
+                if let Some(repo_path) = state.source_repo {
+                    verify_git_commit_exists(repo_path, merge_refish.trim()).await?;
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    Ok((parents, primary_parent))
+    Ok(ResolvedCommitParents {
+        parents,
+        primary_parent,
+        external_from_oid,
+    })
 }
 
 fn lookup_commit<'b>(
@@ -1809,4 +2115,305 @@ fn current_epoch_ms() -> i64 {
         .ok()
         .and_then(|dur| i64::try_from(dur.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command as StdCommand;
+
+    use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
+    use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    type BoxError = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn run_git_sync(
+        repo: &Path,
+        args: &[&str],
+    ) -> std::result::Result<String, Box<dyn std::error::Error>> {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_with_excluded_parent_oid_seeds_tree_identically() -> BoxError {
+        let tmp = TempDir::new()?;
+        let src_repo = tmp.path().join("src_repo");
+        std::fs::create_dir_all(&src_repo)?;
+        run_git_sync(&src_repo, &["init", "-b", "main"])?;
+        run_git_sync(&src_repo, &["config", "user.name", "Alice"])?;
+        run_git_sync(&src_repo, &["config", "user.email", "alice@example.org"])?;
+
+        // Commit 1 (excluded from bounded window): regular, executable, symlink, spaced path
+        std::fs::write(src_repo.join("keep.txt"), b"keep v1\n")?;
+        std::fs::create_dir_all(src_repo.join("bin"))?;
+        let script = src_repo.join("bin/run.sh");
+        std::fs::write(&script, b"#!/bin/sh\necho ok\n")?;
+        let mut perms = std::fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms)?;
+        std::fs::create_dir_all(src_repo.join("docs with space"))?;
+        std::fs::write(src_repo.join("docs with space/note.txt"), b"spaced\n")?;
+        symlink("../keep.txt", src_repo.join("bin/keep_link"))?;
+        run_git_sync(&src_repo, &["add", "-A"])?;
+        run_git_sync(&src_repo, &["commit", "-m", "c1 base"])?;
+
+        // Old branch & tag outside window to exercise `reset <ref> / from <excluded_oid>`
+        run_git_sync(&src_repo, &["branch", "old-branch", "HEAD"])?;
+        run_git_sync(&src_repo, &["tag", "v0", "HEAD"])?;
+
+        // Commit 2 (first in -n2 window): modifies one file and renames another
+        std::fs::write(src_repo.join("keep.txt"), b"keep v2\n")?;
+        run_git_sync(&src_repo, &["add", "keep.txt"])?;
+        run_git_sync(&src_repo, &["commit", "-m", "c2 edit"])?;
+
+        // Commit 3 (second in -n2 window): adds a new file
+        std::fs::write(src_repo.join("added.txt"), b"added v3\n")?;
+        run_git_sync(&src_repo, &["add", "added.txt"])?;
+        run_git_sync(&src_repo, &["commit", "-m", "c3 add"])?;
+
+        // Full-tree bounded reference import
+        let full_cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+            tmp.path().join("full/cas"),
+        ))?);
+        let full_store = Arc::new(
+            SqliteMetadataStore::open(SqliteStoreConfig::new(tmp.path().join("full/meta.db")))
+                .await?,
+        );
+        let repo = RepoId::parse("bounded-seed")?;
+        let full_cfg = GitImportConfig::new(repo.clone(), &src_repo)
+            .with_refs(vec!["refs/heads/main".to_owned()])
+            .with_max_commits(Some(2))
+            .with_full_tree(true);
+        let full_report = GitImporter::new(full_cas, full_store.clone())
+            .import(&full_cfg)
+            .await?;
+        let full_head = full_report.head_changeset.ok_or("missing full head")?;
+        let full_hist = full_store.log_history(&repo, &full_head, 5).await?;
+
+        // Generate bounded fast-export stream using `--reference-excluded-parents` so `from <sha>` appears!
+        let export_out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&src_repo)
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "fast-export",
+                "--show-original-ids",
+                "--date-order",
+                "--reference-excluded-parents",
+                "-n2",
+                "--all",
+            ])
+            .output()?;
+        assert!(export_out.status.success());
+        let stream_text = String::from_utf8_lossy(&export_out.stdout);
+        assert!(
+            stream_text.contains("\nfrom "),
+            "expected `from <sha>` in reference-excluded-parents stream"
+        );
+
+        let delta_cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+            tmp.path().join("delta/cas"),
+        ))?);
+        let delta_store = Arc::new(
+            SqliteMetadataStore::open(SqliteStoreConfig::new(tmp.path().join("delta/meta.db")))
+                .await?,
+        );
+        let delta_cfg = GitImportConfig::new(repo.clone(), &src_repo)
+            .with_full_tree(false)
+            .with_max_commits(Some(2));
+        let delta_importer = GitImporter::new(delta_cas.clone(), delta_store.clone());
+        let state = delta_importer
+            .parse_stream_with_context(
+                &delta_cfg,
+                BufReader::new(export_out.stdout.as_slice()),
+                Some(&src_repo),
+            )
+            .await?;
+        let delta_report = delta_importer
+            .finalize_import_report(&delta_cfg, state, &GitHeadInfo::default())
+            .await?;
+
+        let delta_head = delta_report.head_changeset.ok_or("missing delta head")?;
+        let delta_hist = delta_store.log_history(&repo, &delta_head, 5).await?;
+        assert_eq!(delta_hist.len(), 2);
+        assert_eq!(delta_hist[0].changeset.tree, full_hist[0].changeset.tree);
+        assert_eq!(delta_hist[1].changeset.tree, full_hist[1].changeset.tree);
+        assert_eq!(delta_hist[0].changeset.id, full_hist[0].changeset.id);
+        assert_eq!(delta_hist[1].changeset.id, full_hist[1].changeset.id);
+        assert_eq!(
+            delta_store
+                .repo_owns_objects(&repo, &[ObjectId::Tree(delta_hist[0].changeset.tree)])
+                .await?,
+            vec![true]
+        );
+
+        Ok(())
+    }
+
+    async fn verify_bounded_submodule_case(
+        tmp_root: &Path,
+        parent_repo: &Path,
+        repo: &RepoId,
+        export_bytes: &[u8],
+        label: &str,
+        policy: SubmodulePolicy,
+    ) -> BoxError {
+        let full_cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+            tmp_root.join(format!("{label}-full/cas")),
+        ))?);
+        let full_store = Arc::new(
+            SqliteMetadataStore::open(SqliteStoreConfig::new(
+                tmp_root.join(format!("{label}-full/meta.db")),
+            ))
+            .await?,
+        );
+        let full_cfg = GitImportConfig::new(repo.clone(), parent_repo)
+            .with_max_commits(Some(1))
+            .with_full_tree(true)
+            .with_submodule_policy(policy);
+        let full_rep = GitImporter::new(full_cas, full_store.clone())
+            .import(&full_cfg)
+            .await?;
+        let full_head = full_rep.head_changeset.ok_or("missing full head")?;
+        let full_record = full_store
+            .get_changeset(repo, &full_head)
+            .await?
+            .ok_or("missing full changeset")?;
+
+        let delta_cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+            tmp_root.join(format!("{label}-delta/cas")),
+        ))?);
+        let delta_store = Arc::new(
+            SqliteMetadataStore::open(SqliteStoreConfig::new(
+                tmp_root.join(format!("{label}-delta/meta.db")),
+            ))
+            .await?,
+        );
+        let delta_cfg = GitImportConfig::new(repo.clone(), parent_repo)
+            .with_max_commits(Some(1))
+            .with_full_tree(false)
+            .with_submodule_policy(policy);
+        let importer = GitImporter::new(delta_cas, delta_store.clone());
+        let state = importer
+            .parse_stream_with_context(&delta_cfg, BufReader::new(export_bytes), Some(parent_repo))
+            .await?;
+        let delta_rep = importer
+            .finalize_import_report(&delta_cfg, state, &GitHeadInfo::default())
+            .await?;
+        let delta_head = delta_rep.head_changeset.ok_or("missing delta head")?;
+        let delta_record = delta_store
+            .get_changeset(repo, &delta_head)
+            .await?
+            .ok_or("missing delta changeset")?;
+
+        assert_eq!(delta_record.changeset.tree, full_record.changeset.tree);
+        assert_eq!(delta_record.changeset.id, full_record.changeset.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_seed_handles_submodule_policies_on_excluded_parent() -> BoxError {
+        let tmp = TempDir::new()?;
+        let sub_repo = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub_repo)?;
+        run_git_sync(&sub_repo, &["init", "-b", "main"])?;
+        run_git_sync(&sub_repo, &["config", "user.name", "Alice"])?;
+        run_git_sync(&sub_repo, &["config", "user.email", "alice@example.org"])?;
+        std::fs::write(sub_repo.join("sub.txt"), b"sub\n")?;
+        run_git_sync(&sub_repo, &["add", "sub.txt"])?;
+        run_git_sync(&sub_repo, &["commit", "-m", "sub init"])?;
+        let sub_oid = run_git_sync(&sub_repo, &["rev-parse", "HEAD"])?;
+
+        let parent_repo = tmp.path().join("parent");
+        std::fs::create_dir_all(&parent_repo)?;
+        run_git_sync(&parent_repo, &["init", "-b", "main"])?;
+        run_git_sync(&parent_repo, &["config", "user.name", "Alice"])?;
+        run_git_sync(&parent_repo, &["config", "user.email", "alice@example.org"])?;
+        std::fs::write(parent_repo.join("README.md"), b"v1\n")?;
+        let cacheinfo = format!("160000,{sub_oid},vendor/mod_a");
+        run_git_sync(
+            &parent_repo,
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+        )?;
+        run_git_sync(&parent_repo, &["add", "README.md"])?;
+        run_git_sync(&parent_repo, &["commit", "-m", "c1 with submodule"])?;
+
+        std::fs::write(parent_repo.join("README.md"), b"v2\n")?;
+        run_git_sync(&parent_repo, &["add", "README.md"])?;
+        run_git_sync(&parent_repo, &["commit", "-m", "c2 edit readme"])?;
+
+        let export_out = StdCommand::new("git")
+            .arg("-C")
+            .arg(&parent_repo)
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "fast-export",
+                "--show-original-ids",
+                "--date-order",
+                "--reference-excluded-parents",
+                "-n1",
+                "refs/heads/main",
+            ])
+            .output()?;
+        assert!(export_out.status.success());
+
+        // Reject policy fails on excluded parent submodule
+        let rej_cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+            tmp.path().join("rej/cas"),
+        ))?);
+        let rej_store = Arc::new(
+            SqliteMetadataStore::open(SqliteStoreConfig::new(tmp.path().join("rej/meta.db")))
+                .await?,
+        );
+        let repo = RepoId::parse("sub-seed")?;
+        let rej_cfg = GitImportConfig::new(repo.clone(), &parent_repo).with_full_tree(false);
+        let rej_err = GitImporter::new(rej_cas, rej_store)
+            .parse_stream_with_context(
+                &rej_cfg,
+                BufReader::new(export_out.stdout.as_slice()),
+                Some(&parent_repo),
+            )
+            .await
+            .err()
+            .ok_or("expected Reject policy to fail on excluded parent submodule")?;
+        assert!(matches!(
+            rej_err,
+            GitBridgeError::UnsupportedFileMode { ref mode, .. } if mode == "160000"
+        ));
+
+        for (label, policy) in [
+            ("skip", SubmodulePolicy::Skip),
+            ("marker", SubmodulePolicy::RecordMarker),
+        ] {
+            verify_bounded_submodule_case(
+                tmp.path(),
+                &parent_repo,
+                &repo,
+                &export_out.stdout,
+                label,
+                policy,
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
 }

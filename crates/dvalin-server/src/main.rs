@@ -1,6 +1,6 @@
 //! Authoritative daemon entrypoint for Dvalin (`dvalind`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -10,9 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
-use dvalin_core::{ActorId, CanonicalPath, CapabilityScope, MetadataStore, Permission, RepoId};
+use dvalin_core::{
+    ActorId, CanonicalPath, CapabilityScope, MetadataStore, Permission, RefName, RepoId,
+};
+use dvalin_git_bridge::{
+    GitImportConfig, GitImporter, GitMirrorConfig, GitMirrorExporter, SubmodulePolicy,
+};
 use dvalin_proto::v1::Ed25519PublicKey;
 use dvalin_server::{
     AuthVerifier, Ed25519Keypair, GcPolicyConfig, ServerState, checked_epoch_ms,
@@ -39,6 +44,25 @@ static ATOMIC_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Copy, Clone, Debug, Default, ValueEnum)]
+enum SubmodulePolicyArg {
+    #[default]
+    Reject,
+    Skip,
+    #[value(name = "record-marker")]
+    RecordMarker,
+}
+
+impl From<SubmodulePolicyArg> for SubmodulePolicy {
+    fn from(arg: SubmodulePolicyArg) -> Self {
+        match arg {
+            SubmodulePolicyArg::Reject => Self::Reject,
+            SubmodulePolicyArg::Skip => Self::Skip,
+            SubmodulePolicyArg::RecordMarker => Self::RecordMarker,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -184,6 +208,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Import commits, trees, blobs, and refs from a Git repository via `git fast-export`.
+    ImportGit(ImportGitArgs),
+    /// Incrementally export landed Dvalin changesets to a Git repository via `git fast-import`.
+    MirrorGit(MirrorGitArgs),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -704,13 +732,247 @@ async fn run_gc(
     Ok(())
 }
 
+#[derive(Debug, Args)]
+struct ImportGitArgs {
+    /// Target Dvalin repository ID.
+    #[arg(long)]
+    repo: String,
+    /// Source Git repository directory (working tree or bare repository).
+    #[arg(long)]
+    source: PathBuf,
+    /// Optional Git refs or revision ranges to import (repeatable or comma-delimited).
+    #[arg(long = "refs", value_delimiter = ',')]
+    refs: Vec<String>,
+    /// Optional maximum commit count per selected ref (`-n <N>`).
+    #[arg(long)]
+    max_commits: Option<usize>,
+    /// Stream incremental Git deltas without `--full-tree` re-emission (default).
+    #[arg(long, conflicts_with = "full_tree")]
+    delta: bool,
+    /// Pass `--full-tree` to `git fast-export` instead of incremental delta mode.
+    #[arg(long, conflicts_with = "delta")]
+    full_tree: bool,
+    /// Policy for Git `160000` gitlink (submodule) entries.
+    #[arg(long, value_enum, default_value_t = SubmodulePolicyArg::Reject)]
+    submodules: SubmodulePolicyArg,
+    /// State directory containing `cas/` and `meta.db`.
+    #[arg(long, default_value = ".dvalind")]
+    data_dir: PathBuf,
+    /// Emit machine-readable JSON summary.
+    #[arg(long)]
+    json: bool,
+}
+
+async fn run_import_git(args: ImportGitArgs) -> Result<()> {
+    let _ = args.delta;
+    let repo_id = RepoId::parse(&args.repo)?;
+    if !args.source.exists() {
+        bail!(
+            "source Git repository `{}` does not exist",
+            args.source.display()
+        );
+    }
+
+    let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+        args.data_dir.join("cas"),
+    ))?);
+    let store = Arc::new(
+        SqliteMetadataStore::open(SqliteStoreConfig::new(args.data_dir.join("meta.db"))).await?,
+    );
+
+    let mut config = GitImportConfig::new(repo_id.clone(), &args.source)
+        .with_full_tree(args.full_tree)
+        .with_max_commits(args.max_commits)
+        .with_submodule_policy(args.submodules.into());
+    if !args.refs.is_empty() {
+        config = config.with_refs(args.refs);
+    }
+
+    let importer = GitImporter::new(cas, Arc::clone(&store) as _);
+    let report = importer.import(&config).await?;
+
+    let actor = cli_actor()?;
+    record_audit_event(
+        store.as_ref(),
+        Some(&repo_id),
+        &actor,
+        "admin.git_import",
+        json!({
+            "repo": repo_id,
+            "source": args.source,
+            "commits_imported": report.commits_imported,
+            "blobs_stored": report.blobs_stored,
+            "trees_stored": report.trees_stored,
+            "full_tree": args.full_tree,
+            "head_changeset": report.head_changeset,
+            "imported_refs": report.imported_refs,
+        }),
+    )
+    .await?;
+
+    if args.json {
+        let payload = json!({
+            "repo": repo_id,
+            "full_tree": args.full_tree,
+            "commits_imported": report.commits_imported,
+            "blobs_stored": report.blobs_stored,
+            "trees_stored": report.trees_stored,
+            "imported_refs": report.imported_refs,
+            "head_changeset": report.head_changeset,
+            "git_commit_map": report.git_commit_map,
+            "dvalin_commit_map": report.dvalin_commit_map,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        let head_str = report
+            .head_changeset
+            .map_or_else(|| "none".to_owned(), |id| id.to_hex());
+        println!(
+            "imported repo `{repo_id}` from `{}` (commits={}, blobs={}, trees={}, refs={}, full_tree={}, head={head_str})",
+            args.source.display(),
+            report.commits_imported,
+            report.blobs_stored,
+            report.trees_stored,
+            report.imported_refs.len(),
+            args.full_tree,
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+struct MirrorGitArgs {
+    /// Source Dvalin repository ID.
+    #[arg(long)]
+    repo: String,
+    /// Target local Git repository path (initialized bare if missing).
+    #[arg(long)]
+    target: PathBuf,
+    /// Persistent mirror watermark JSON path (defaults to `<data-dir>/mirrors/<repo>.watermark.json`).
+    #[arg(long)]
+    watermark: Option<PathBuf>,
+    /// Optional Dvalin refs to mirror (repeatable or comma-delimited).
+    #[arg(long = "refs", value_delimiter = ',')]
+    refs: Vec<String>,
+    /// Optional Git remote name, URL, or bare path to `git push` after export.
+    #[arg(long)]
+    remote: Option<String>,
+    /// State directory containing `cas/` and `meta.db`.
+    #[arg(long, default_value = ".dvalind")]
+    data_dir: PathBuf,
+    /// Emit machine-readable JSON summary.
+    #[arg(long)]
+    json: bool,
+}
+
+async fn run_mirror_git(args: MirrorGitArgs) -> Result<()> {
+    let repo_id = RepoId::parse(&args.repo)?;
+    let watermark_path = args.watermark.unwrap_or_else(|| {
+        args.data_dir
+            .join("mirrors")
+            .join(format!("{repo_id}.watermark.json"))
+    });
+    let parsed_refs: Vec<RefName> = args
+        .refs
+        .iter()
+        .map(|raw| RefName::parse(raw.trim()))
+        .collect::<std::result::Result<_, _>>()?;
+
+    let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+        args.data_dir.join("cas"),
+    ))?);
+    let store = Arc::new(
+        SqliteMetadataStore::open(SqliteStoreConfig::new(args.data_dir.join("meta.db"))).await?,
+    );
+
+    let mut config = GitMirrorConfig::new(repo_id.clone(), &args.target, &watermark_path);
+    if !parsed_refs.is_empty() {
+        config = config.with_refs(parsed_refs);
+    }
+    if let Some(remote) = args.remote {
+        config = config.with_remote(Some(remote));
+    }
+
+    let exporter = GitMirrorExporter::new(cas, Arc::clone(&store) as _);
+    let report = exporter.export(&config).await?;
+
+    let actor = cli_actor()?;
+    record_audit_event(
+        store.as_ref(),
+        Some(&repo_id),
+        &actor,
+        "admin.git_mirror",
+        json!({
+            "repo": repo_id,
+            "target": args.target,
+            "watermark_path": watermark_path,
+            "commits_exported": report.commits_exported,
+            "blobs_exported": report.blobs_exported,
+            "updated_refs": report.updated_refs,
+            "pushed": report.pushed,
+            "last_mirrored_changeset": report.watermark.last_mirrored_changeset,
+        }),
+    )
+    .await?;
+
+    if args.json {
+        let ref_map_json: BTreeMap<&str, serde_json::Value> = report
+            .watermark
+            .ref_map
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.as_str(),
+                    json!({
+                        "changeset_id": entry.changeset_id,
+                        "git_commit": entry.git_commit,
+                    }),
+                )
+            })
+            .collect();
+        let payload = json!({
+            "repo": repo_id,
+            "target": args.target,
+            "watermark_path": watermark_path,
+            "commits_exported": report.commits_exported,
+            "blobs_exported": report.blobs_exported,
+            "updated_refs": report.updated_refs,
+            "pushed": report.pushed,
+            "watermark": {
+                "last_mirrored_changeset": report.watermark.last_mirrored_changeset,
+                "ref_map": ref_map_json,
+                "exported_commits": report.watermark.exported_commits,
+                "updated_at_ms": report.watermark.updated_at_ms,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "mirrored repo `{repo_id}` to `{}` (commits={}, blobs={}, refs={}, pushed={}, watermark={})",
+            args.target.display(),
+            report.commits_exported,
+            report.blobs_exported,
+            report.updated_refs.len(),
+            report.pushed,
+            watermark_path.display(),
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
     match cli.command {
         None => Ok(()),
-        Some(Commands::Serve {
+        Some(command) => dispatch_command(command).await,
+    }
+}
+
+async fn dispatch_command(command: Commands) -> Result<()> {
+    match command {
+        Commands::Serve {
             config,
             listen,
             data_dir,
@@ -720,7 +982,7 @@ async fn main() -> Result<()> {
             insecure_http,
             require_pop,
             issuer_keys,
-        }) => {
+        } => {
             run_serve(ServeArgs {
                 config,
                 listen,
@@ -734,8 +996,8 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Some(Commands::Keygen { out }) => run_keygen(out),
-        Some(Commands::MintToken {
+        Commands::Keygen { out } => run_keygen(out),
+        Commands::MintToken {
             issuer_secret,
             issuer,
             subject,
@@ -745,7 +1007,7 @@ async fn main() -> Result<()> {
             prefixes,
             ttl_secs,
             data_dir,
-        }) => {
+        } => {
             run_mint_token(MintTokenArgs {
                 issuer_secret: &issuer_secret,
                 issuer: &issuer,
@@ -759,28 +1021,28 @@ async fn main() -> Result<()> {
             })
             .await
         }
-        Some(Commands::RevokeToken {
+        Commands::RevokeToken {
             data_dir,
             token_id,
             reason,
             json,
-        }) => run_revoke_token(&data_dir, &token_id, reason.as_deref(), json).await,
-        Some(Commands::TlsInit {
+        } => run_revoke_token(&data_dir, &token_id, reason.as_deref(), json).await,
+        Commands::TlsInit {
             hosts,
             cert_out,
             key_out,
-        }) => run_tls_init(&hosts, &cert_out, &key_out),
-        Some(Commands::Backup {
+        } => run_tls_init(&hosts, &cert_out, &key_out),
+        Commands::Backup {
             data_dir,
             out,
             json,
-        }) => run_backup(&data_dir, &out, json).await,
-        Some(Commands::Restore {
+        } => run_backup(&data_dir, &out, json).await,
+        Commands::Restore {
             backup,
             data_dir,
             json,
-        }) => run_restore(&backup, &data_dir, json).await,
-        Some(Commands::Gc {
+        } => run_restore(&backup, &data_dir, json).await,
+        Commands::Gc {
             data_dir,
             cache_dir,
             min_age_secs,
@@ -788,7 +1050,7 @@ async fn main() -> Result<()> {
             dry_run,
             repos,
             json,
-        }) => {
+        } => {
             run_gc(
                 &data_dir,
                 cache_dir,
@@ -800,5 +1062,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Commands::ImportGit(args) => run_import_git(args).await,
+        Commands::MirrorGit(args) => run_mirror_git(args).await,
     }
 }

@@ -76,6 +76,8 @@ Target names (`<name>`) must be `1..=128` ASCII bytes from `[A-Za-z0-9._:-]`, mu
 | `env_allowlist` | `string[]` | `[]` | Host environment variable names forwarded into the sandbox and hashed into `ActionKey`. All other host env vars are cleared (`env_clear()`). |
 | `outputs` | `string[]` | `[]` | Declared workspace-relative artifact paths or globs captured into CAS and hydrated on `ActionCache` hits. Must stay strictly inside the workspace. |
 | `timeout_secs` | `integer` (`u64 > 0`) | `[forge].default_timeout_secs` or `60s` | Per-target wall-clock execution limit before process-group `SIGKILL`. |
+| `lockfile` | `table` (`[targets.<name>.lockfile]`) | None | Optional lockfile importer binding (`name` + `importer`) enabling per-package dependency pruning. |
+| `env_layers` | `string[]` | `[]` | Declared `[env_layers.<layer>]` names hydrated into the job workspace via CoW before `command` runs. |
 
 ### Validating `dvalin.toml` Locally
 
@@ -328,3 +330,93 @@ Before any hook response is accepted (`HookOutcome::Resolved`), `HookDispatcher`
 3. Under `HookPolicy::strict_capability_check = true` (enabled by default), conflict-resolution patches must target `payload.conflicted_paths` unless explicitly listed in `payload.capability_scope.path_prefixes`.
 
 Any capability violation, malformed JSON response, oversized body, or timeout automatically downgrades to `HookOutcome::Fallback` (`FallbackDisposition::Reject` for conflicts, `FallbackDisposition::Escalate` for triage).
+
+---
+
+## 5. Lockfile-Aware Monorepo Pruning & Shared Environment Layers
+
+Monorepo repositories with shared root lockfiles (`pnpm-lock.yaml`, `Cargo.lock`, `package-lock.json`, `uv.lock`) and large installed dependency trees (`node_modules`, `.venv`) can opt into fine-grained importer pruning and Copy-on-Write environment layers in `dvalin.toml`.
+
+### Lockfile Pruning (`[forge.lockfiles.<alias>]` & `[targets.<name>.lockfile]`)
+
+Declare one or more repository lockfiles under `[forge.lockfiles.<alias>]` and bind individual targets to their resolved importer or workspace crate via `[targets.<name>.lockfile]`:
+
+```toml
+[forge.lockfiles.pnpm]
+kind = "pnpm"
+path = "pnpm-lock.yaml"
+max_bytes = 67108864 # optional; defaults to 64 MiB
+
+[targets.web]
+tier = "fast"
+sources = ["packages/web/src/**/*.ts", "packages/web/package.json"]
+command = ["pnpm", "--filter", "web", "test"]
+
+[targets.web.lockfile]
+name = "pnpm"
+importer = "packages/web"
+```
+
+#### `[forge.lockfiles.<alias>]` Keys
+
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `kind` | `"pnpm"` \| `"cargo"` \| `"npm"` \| `"uv"` \| `"generic"` | **Yes** | Built-in lockfile analyzer format (`pnpm` v6/v9, `cargo` v3/v4, `npm` v2/v3, `uv` v1, or `generic` whole-file `BLAKE3`). |
+| `path` | `string` | **Yes** | Canonical repo-relative lockfile path (duplicate paths across aliases are rejected). |
+| `max_bytes` | `integer` (`usize > 0`) | No | Maximum uncompressed lockfile payload accepted by the analyzer (defaults to `64 MiB`). |
+
+#### `[targets.<name>.lockfile]` Keys
+
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | **Yes** | Lockfile alias declared under `[forge.lockfiles.<alias>]`. |
+| `importer` | `string` | **Yes** | Package importer path (e.g., `"."` or `"packages/web"` for `pnpm`/`npm`) or workspace member/crate name (for `cargo`/`uv`). Leading `./` and trailing `/` are normalized. |
+
+#### Fail-Closed Fallback Guarantee
+
+When lockfile blobs are available during Merkle pruning (`AffectedPruner::prune_trees_with_blobs`), Dvalin computes per-importer transitive dependency subgraph digests and mixes them into each bound target's `ActionKey` (`importer_dep_digest`). Editing a single package's dependency in a shared lockfile invalidates **only** targets whose importer subgraph changed (plus their downstream `deps` dependents) while preserving cache hits for unaffected packages.
+
+Every analyzer fails closed rather than risking a false cache hit:
+- Parse errors, unsupported lockfile schema versions (outside `pnpm` v6/v9, `cargo` v3/v4, `npm` v2/v3, `uv` v1), missing `importer` entries, `max_bytes` overflows, or blob-less `prune_paths`/`prune_deltas` invocations automatically fall back to invalidating all targets bound to that lockfile.
+- Use `kind = "generic"` when an ecosystem lockfile should trigger whole-file `BLAKE3` invalidation without importer graph parsing.
+
+---
+
+### Shared CoW Environment Layers (`[env_layers.<name>]` & `env_layers`)
+
+Declare reusable dependency installation layers under `[env_layers.<name>]` and attach them to targets via `env_layers`:
+
+```toml
+[env_layers.js-deps]
+key_files = ["pnpm-lock.yaml", "package.json", "packages/*/package.json"]
+install_command = ["pnpm", "install", "--frozen-lockfile"]
+mount_paths = ["node_modules", "packages/*/node_modules"]
+mode = "cow" # "cow" (default) or "readonly"
+env_allowlist = ["PATH", "HOME"]
+timeout_secs = 300
+
+[targets.web-lint]
+tier = "fast"
+sources = ["packages/web/src/**/*.ts"]
+command = ["pnpm", "--filter", "web", "lint"]
+env_layers = ["js-deps"]
+env_allowlist = ["PATH", "HOME"]
+```
+
+#### `[env_layers.<name>]` Keys
+
+| Key | Type | Default / Required | Description |
+| --- | --- | --- | --- |
+| `key_files` | `string[]` | **Required (non-empty)** | Repo-relative glob patterns (`literal_separator = true`) whose matching file contents hash into `EnvLayerKey`. |
+| `install_command` | `string[]` | **Required (non-empty)** | Command `argv` vector executed in an isolated sandbox checkout to populate `mount_paths`. |
+| `mount_paths` | `string[]` | **Required (non-empty)** | Repo-relative directories or workspace globs (`"node_modules"`, `".venv"`, `"packages/*/node_modules"`) captured and CoW-hydrated. Must not be `.` or contain `..`. |
+| `mode` | `"cow"` \| `"readonly"` | `"cow"` | Hydration mode inside job workspaces (`cow` gives writable CoW directories; `readonly` marks mounted directories read-only `0o555`). |
+| `env_allowlist` | `string[]` | `[]` | Host environment variable names forwarded during layer installation (strictly intersected with the worker's `--env-ceiling` and stripped of ambient secrets). |
+| `timeout_secs` | `integer` (`u64 > 0`) | `[forge].default_timeout_secs` | Installation timeout override in seconds. |
+| `toolchain_hash` | `string` | `[forge].toolchain_hash` | Toolchain digest override mixed into `EnvLayerKey`. |
+
+#### Security, Isolation & Disk Quota (`EnvLayerCache`)
+
+- **Trust-tier isolation (`main` vs `pr`):** Cached layers are partitioned under `<cache_dir>/env-layers/{main,pr}/`. Trusted `main` runs read and populate `main/`; untrusted `pr` runs read `pr/` (and may hydrate read-only from `main/`) while writing new builds exclusively to `pr/`, preventing PR jobs from poisoning `main` caches.
+- **Symlink containment:** Captured and hydrated `mount_paths` are checked iteratively (`MAX_SYMLINK_HOPS = 32`), permitting valid intra-workspace relative links (such as `node_modules/.pnpm/...`) while rejecting workspace escapes or symlink cycles.
+- **Single-flight, CoW hydration & LRU disk quota:** Concurrent misses on the same `EnvLayerKey` share one install via single-flight locking, staged cache entries are marked immutable (`mode & !0o222`), jobs hydrate via native Copy-on-Write clones (`clonefile` / `FICLONE` / `OverlayFS`) guarded by RAII leases, and unleased entries are bounded by an LRU disk quota (`DEFAULT_MAX_ENV_LAYER_BYTES = 16 GiB`).
