@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 
 use dvalin_core::{
@@ -295,6 +296,83 @@ pub fn unmount_overlay(_merged_dir: &Path) -> Result<(), WorkspaceError> {
     ))
 }
 
+/// Parses Linux `/proc/mounts` (or `/proc/self/mounts`) content and returns `true` if `target`
+/// appears as an active mount point, decoding octal escapes (`\040`, `\011`, `\012`, `\134`).
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use dvalin_workspace::parse_proc_mounts_is_mounted;
+///
+/// let mounts = "overlay /var/ws\\040one overlay rw,relatime 0 0\n";
+/// assert!(parse_proc_mounts_is_mounted(mounts, Path::new("/var/ws one")));
+/// assert!(!parse_proc_mounts_is_mounted(mounts, Path::new("/var/other")));
+/// ```
+#[must_use]
+pub fn parse_proc_mounts_is_mounted(mounts_content: &str, target: &Path) -> bool {
+    for line in mounts_content.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let _source = fields.next();
+        let Some(mount_raw) = fields.next() else {
+            continue;
+        };
+        if decode_proc_mount_path(mount_raw) == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_proc_mount_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && is_octal_digit(bytes[i + 1])
+            && is_octal_digit(bytes[i + 2])
+            && is_octal_digit(bytes[i + 3])
+        {
+            let decoded =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(decoded);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+const fn is_octal_digit(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'7')
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_path_mounted_in_proc(target: &Path) -> bool {
+    let Ok(content) =
+        fs::read_to_string("/proc/self/mounts").or_else(|_| fs::read_to_string("/proc/mounts"))
+    else {
+        return false;
+    };
+    if parse_proc_mounts_is_mounted(&content, target) {
+        return true;
+    }
+    fs::canonicalize(target).is_ok_and(|canon| parse_proc_mounts_is_mounted(&content, &canon))
+}
+
 /// Scans a Linux `OverlayFS` `upperdir` (or portable whiteout directory tree) in
 /// `O(edited files)` time without walking `lowerdir`.
 ///
@@ -302,8 +380,9 @@ pub fn unmount_overlay(_merged_dir: &Path) -> Result<(), WorkspaceError> {
 /// - `Added`: files/symlinks in `upperdir` absent from `tracked_base_paths`
 /// - `Modified`: files/symlinks in `upperdir` present in `tracked_base_paths`
 /// - `Deleted`: `.wh.<filename>` whiteout marker files, `.wh..wh..opq` opaque directory markers,
-///   and Unix `(0, 0)` character-device whiteout nodes (`FileTypeExt::is_char_device` with
-///   `MetadataExt::rdev() == 0`).
+///   Linux `trusted.overlay.opaque` / `user.overlay.opaque` xattrs (`"y"`), Unix `(0, 0)`
+///   character-device whiteout nodes (`FileTypeExt::is_char_device` with
+///   `MetadataExt::rdev() == 0`), and tracked paths replaced by file/directory type changes.
 ///
 /// Returns deterministic entries sorted by [`CanonicalPath`].
 ///
@@ -326,6 +405,9 @@ pub fn scan_overlay_upperdir(
     }
 
     let mut state = UpperdirScanState::default();
+    if has_overlay_opaque_xattr(upperdir)? {
+        state.root_opaque = true;
+    }
 
     for entry_res in WalkDir::new(upperdir).follow_links(false).min_depth(1) {
         let entry = entry_res.map_err(|err| {
@@ -379,6 +461,28 @@ impl UpperdirScanState {
         }
 
         for (path, kind) in self.present_files {
+            // If a regular file or symlink in upperdir replaced a tracked directory, mark all
+            // tracked descendants strictly beneath `path/` as Deleted.
+            if kind == DirtyEntryKind::Added {
+                for tracked in tracked_base_paths.range((Bound::Excluded(&path), Bound::Unbounded))
+                {
+                    if !tracked.as_str().starts_with(path.as_str()) {
+                        break;
+                    }
+                    let next_byte = tracked
+                        .as_str()
+                        .as_bytes()
+                        .get(path.as_str().len())
+                        .copied();
+                    match next_byte {
+                        Some(b'/') => {
+                            dirty_map.insert(tracked.clone(), DirtyEntryKind::Deleted);
+                        }
+                        Some(b) if b > b'/' => break,
+                        _ => {}
+                    }
+                }
+            }
             dirty_map.insert(path, kind);
         }
 
@@ -420,6 +524,9 @@ fn process_upperdir_entry(
             return Ok(());
         }
         let dir_rel = relative_path_to_canonical(rel)?;
+        if has_overlay_opaque_xattr(entry.path())? {
+            state.opaque_dirs.push(dir_rel.clone());
+        }
         if tracked_base_paths.contains(&dir_rel) {
             state.replaced_dirs.push(dir_rel);
         }
@@ -475,6 +582,40 @@ fn process_upperdir_entry(
     };
     state.present_files.insert(canonical, kind);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn has_overlay_opaque_xattr(path: &Path) -> Result<bool, WorkspaceError> {
+    use rustix::io::Errno;
+
+    let mut buf = [0u8; 8];
+    for attr in ["trusted.overlay.opaque", "user.overlay.opaque"] {
+        match rustix::fs::lgetxattr(path, attr, &mut buf[..]) {
+            Ok(len) => {
+                if buf.get(..len) == Some(b"y".as_slice()) {
+                    return Ok(true);
+                }
+            }
+            Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::RANGE | Errno::PERM | Errno::ACCES) => {}
+            Err(err) => {
+                return Err(WorkspaceError::io_path(
+                    "read overlay opaque xattr",
+                    path,
+                    std::io::Error::from_raw_os_error(err.raw_os_error()),
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Matches fallible Linux xattr check signature"
+)]
+fn has_overlay_opaque_xattr(_path: &Path) -> Result<bool, WorkspaceError> {
+    Ok(false)
 }
 
 #[cfg(unix)]

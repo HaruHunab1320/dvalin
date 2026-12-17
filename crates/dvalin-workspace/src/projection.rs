@@ -8,14 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dvalin_core::{
-    BlobId, CanonicalPath, CasStore, DvalinError, EntryKind, FileMode, MAX_PATH_BYTES, Tree,
-    TreeId, validate_segment,
+    BlobId, CanonicalPath, CasStore, DvalinError, EntryKind, FileMode, Tree, TreeId,
+    validate_segment, validate_symlink_chains, validate_tree_case_collisions,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::cow::create_symlink;
 use crate::error::WorkspaceError;
-use crate::status::{BaselineEntry, BaselineIndex, capture_baseline_from_dir, metadata_mtime_ns};
+use crate::status::{
+    BaselineEntry, BaselineIndex, capture_baseline_from_dir, current_unix_ns, metadata_mtime_ns,
+};
 
 const MAX_TREE_DEPTH: usize = 256;
 
@@ -59,13 +61,19 @@ impl ProjectionManifest {
             .collect()
     }
 
-    /// Looks up the base [`BlobId`] for `path`, if present in this manifest.
+    /// Looks up the full manifest tuple `(path, blob_id, size, mode)` for `path`, if present.
     #[must_use]
-    pub fn blob_id(&self, path: &CanonicalPath) -> Option<BlobId> {
+    pub fn entry(&self, path: &CanonicalPath) -> Option<&(CanonicalPath, BlobId, u64, FileMode)> {
         self.entries
             .binary_search_by(|(entry_path, _, _, _)| entry_path.cmp(path))
             .ok()
-            .map(|idx| self.entries[idx].1)
+            .map(|idx| &self.entries[idx])
+    }
+
+    /// Looks up the base [`BlobId`] for `path`, if present in this manifest.
+    #[must_use]
+    pub fn blob_id(&self, path: &CanonicalPath) -> Option<BlobId> {
+        self.entry(path).map(|(_, id, _, _)| *id)
     }
 
     /// Returns references to entries matching at least one prefix in `prefixes`.
@@ -156,6 +164,7 @@ impl ProjectionManifest {
         }
 
         let mut seen = BTreeSet::new();
+        let mut dir_prefixes = BTreeSet::new();
         for (entry_path, _, _, mode) in &manifest.entries {
             if !seen.insert(entry_path.clone()) {
                 return Err(WorkspaceError::ManifestCorrupted(format!(
@@ -169,7 +178,20 @@ impl ProjectionManifest {
                     path.display()
                 )));
             }
+            let mut cur = entry_path.parent();
+            while let Some(parent) = cur {
+                if !dir_prefixes.insert(parent.clone()) {
+                    break;
+                }
+                cur = parent.parent();
+            }
         }
+        validate_tree_case_collisions(seen.iter().chain(dir_prefixes.iter())).map_err(|err| {
+            WorkspaceError::ManifestCorrupted(format!(
+                "case-folding collision in projection manifest `{}`: {err}",
+                path.display()
+            ))
+        })?;
 
         manifest.entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(manifest)
@@ -179,14 +201,8 @@ impl ProjectionManifest {
 /// Validates that a symbolic link at `link_rel_path` with target `target` cannot escape the
 /// workspace root or inject control/platform-absolute paths.
 ///
-/// Rejects:
-/// - empty targets
-/// - targets exceeding [`MAX_PATH_BYTES`]
-/// - NUL (`\0`) or ASCII control characters (`0x00..=0x1F`, `0x7F`)
-/// - targets starting with `/` (absolute POSIX path)
-/// - targets containing `\` (backslash / UNC path / Windows traversal)
-/// - Windows drive-letter prefixes (e.g. `C:foo`, `C:/foo`)
-/// - relative `..` components that climb above the workspace root directory
+/// Delegates to [`dvalin_core::validate_symlink_target`] and maps path-validation errors into
+/// [`WorkspaceError::SymlinkEscape`].
 ///
 /// # Examples
 ///
@@ -208,58 +224,14 @@ pub fn validate_symlink_target(
     link_rel_path: &CanonicalPath,
     target: &str,
 ) -> Result<(), WorkspaceError> {
-    let make_err = |reason: &str| WorkspaceError::SymlinkEscape {
-        path: link_rel_path.to_string(),
-        target: target.to_owned(),
-        reason: reason.to_owned(),
-    };
-
-    if target.is_empty() {
-        return Err(make_err("symlink target must not be empty"));
-    }
-    if target.len() > MAX_PATH_BYTES {
-        return Err(make_err("symlink target exceeds maximum path byte length"));
-    }
-    if target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(make_err(
-            "symlink target contains NUL or ASCII control characters",
-        ));
-    }
-    if target.starts_with('/') {
-        return Err(make_err("absolute POSIX symlink targets are forbidden"));
-    }
-    if target.contains('\\') {
-        return Err(make_err(
-            "backslashes (`\\`) and UNC symlink targets are forbidden",
-        ));
-    }
-
-    let bytes = target.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(make_err(
-            "drive-qualified Windows symlink targets are forbidden",
-        ));
-    }
-
-    let mut depth = link_rel_path.as_str().matches('/').count();
-    for segment in target.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                if depth == 0 {
-                    return Err(make_err(
-                        "relative `..` traversal escapes above workspace root",
-                    ));
-                }
-                depth -= 1;
-            }
-            _ => {
-                depth = depth.saturating_add(1);
-            }
-        }
-    }
-
-    Ok(())
+    dvalin_core::validate_symlink_target(link_rel_path, target).map_err(|err| match err {
+        DvalinError::InvalidPath { reason, .. } => WorkspaceError::SymlinkEscape {
+            path: link_rel_path.to_string(),
+            target: target.to_owned(),
+            reason,
+        },
+        other => WorkspaceError::Core(other),
+    })
 }
 
 /// Thread-safe, per-tree locked cache managing shared read-only-by-contract CAS tree
@@ -388,7 +360,7 @@ impl ProjectionCache {
                 rebuilt.save_to_path(&manifest_path)?;
                 rebuilt
             };
-            let baseline = Arc::new(capture_baseline_from_dir(&proj_dir)?);
+            let baseline = Arc::new(capture_projection_baseline(&proj_dir, &loaded)?);
             self.insert_cached_entry(*tree_id, Arc::clone(&loaded), Arc::clone(&baseline));
             return Ok((proj_dir, loaded, baseline));
         }
@@ -438,6 +410,8 @@ impl ProjectionCache {
         manifest_path: &Path,
         cas: &dyn CasStore,
     ) -> Result<(ProjectionManifest, BaselineIndex), WorkspaceError> {
+        let plan = collect_validated_tree_plan(*tree_id, cas).await?;
+
         fs::create_dir_all(&self.projections_root).map_err(|err| {
             WorkspaceError::io_path("create projections root", &self.projections_root, err)
         })?;
@@ -457,7 +431,8 @@ impl ProjectionCache {
         fs::create_dir_all(&staging_dir)
             .map_err(|err| WorkspaceError::io_path("create staging dir", &staging_dir, err))?;
 
-        let (manifest, mut baseline) = project_tree_to_dir(*tree_id, &staging_dir, cas).await?;
+        let (manifest, mut baseline) =
+            write_tree_plan_to_dir(*tree_id, plan, &staging_dir, cas).await?;
         manifest.save_to_path(&staging_manifest)?;
 
         if proj_dir.exists() {
@@ -466,7 +441,7 @@ impl ProjectionCache {
                     WorkspaceError::io_path("publish projection manifest", manifest_path, err)
                 })?;
             }
-            baseline = capture_baseline_from_dir(proj_dir)?;
+            baseline = capture_projection_baseline(proj_dir, &manifest)?;
         } else {
             fs::rename(&staging_manifest, manifest_path).map_err(|err| {
                 WorkspaceError::io_path("publish projection manifest", manifest_path, err)
@@ -485,7 +460,7 @@ impl ProjectionCache {
                     if !manifest_path.is_file() {
                         manifest.save_to_path(manifest_path)?;
                     }
-                    baseline = capture_baseline_from_dir(proj_dir)?;
+                    baseline = capture_projection_baseline(proj_dir, &manifest)?;
                 }
                 Err(err) => {
                     return Err(WorkspaceError::io_path(
@@ -536,11 +511,62 @@ struct TraversalFrame {
     ancestors: Vec<TreeId>,
 }
 
+struct PlannedBlob {
+    path: CanonicalPath,
+    id: BlobId,
+    size: u64,
+    mode: FileMode,
+}
+
+struct PlannedSymlink {
+    path: CanonicalPath,
+    target_id: BlobId,
+    size: u64,
+    target_str: String,
+}
+
+struct ValidatedTreePlan {
+    dirs: Vec<CanonicalPath>,
+    blobs: Vec<PlannedBlob>,
+    symlinks: Vec<PlannedSymlink>,
+}
+
+impl ValidatedTreePlan {
+    fn into_manifest(self, root_tree: TreeId) -> ProjectionManifest {
+        let mut entries = Vec::with_capacity(self.blobs.len() + self.symlinks.len());
+        for blob in self.blobs {
+            entries.push((blob.path, blob.id, blob.size, blob.mode));
+        }
+        for sym in self.symlinks {
+            entries.push((sym.path, sym.target_id, sym.size, FileMode::Symlink));
+        }
+        ProjectionManifest::new(root_tree, entries)
+    }
+}
+
+fn capture_projection_baseline(
+    proj_dir: &Path,
+    manifest: &ProjectionManifest,
+) -> Result<BaselineIndex, WorkspaceError> {
+    Ok(capture_baseline_from_dir(proj_dir)?.into_projection_baseline(manifest))
+}
+
 async fn collect_manifest_from_cas(
     root_tree: TreeId,
     cas: &dyn CasStore,
 ) -> Result<ProjectionManifest, WorkspaceError> {
-    let mut entries = Vec::new();
+    let plan = collect_validated_tree_plan(root_tree, cas).await?;
+    Ok(plan.into_manifest(root_tree))
+}
+
+async fn collect_validated_tree_plan(
+    root_tree: TreeId,
+    cas: &dyn CasStore,
+) -> Result<ValidatedTreePlan, WorkspaceError> {
+    let mut all_paths = Vec::new();
+    let mut dirs = Vec::new();
+    let mut blobs = Vec::new();
+    let mut symlinks = Vec::new();
     let mut stack = vec![TraversalFrame {
         tree_id: root_tree,
         parent_rel: None,
@@ -553,13 +579,20 @@ async fn collect_manifest_from_cas(
             validate_segment(&entry.name)?;
             validate_entry_mode(entry)?;
             let rel_path = join_rel_path(frame.parent_rel.as_ref(), &entry.name)?;
+            all_paths.push(rel_path.clone());
 
             match entry.kind {
                 EntryKind::Tree { id } => {
+                    dirs.push(rel_path.clone());
                     push_child_frame(&mut stack, &frame.ancestors, id, rel_path)?;
                 }
                 EntryKind::Blob { id, size } => {
-                    entries.push((rel_path, id, size, entry.mode));
+                    blobs.push(PlannedBlob {
+                        path: rel_path,
+                        id,
+                        size,
+                        mode: entry.mode,
+                    });
                 }
                 EntryKind::Symlink { target } => {
                     let bytes = cas.get_blob(&target).await?;
@@ -568,89 +601,111 @@ async fn collect_manifest_from_cas(
                     let size = u64::try_from(bytes.len()).map_err(|_| {
                         WorkspaceError::ManifestCorrupted("symlink target size overflow".to_owned())
                     })?;
-                    entries.push((rel_path, target, size, FileMode::Symlink));
+                    symlinks.push(PlannedSymlink {
+                        path: rel_path,
+                        target_id: target,
+                        size,
+                        target_str: target_str.to_owned(),
+                    });
                 }
             }
         }
     }
 
-    Ok(ProjectionManifest::new(root_tree, entries))
+    // Validate full-tree case-folding collisions and multi-hop symlink chains BEFORE touching disk.
+    validate_tree_case_collisions(all_paths.iter())?;
+    validate_planned_symlink_chains(&symlinks)?;
+
+    Ok(ValidatedTreePlan {
+        dirs,
+        blobs,
+        symlinks,
+    })
 }
 
-async fn project_tree_to_dir(
+fn validate_planned_symlink_chains(symlinks: &[PlannedSymlink]) -> Result<(), WorkspaceError> {
+    let iter = symlinks
+        .iter()
+        .map(|sym| (&sym.path, sym.target_str.as_str()));
+    validate_symlink_chains(iter).map_err(|err| match err {
+        DvalinError::InvalidPath { path, reason } => {
+            let target = symlinks
+                .iter()
+                .find(|sym| sym.path.as_str() == path)
+                .map_or_else(|| path.clone(), |sym| sym.target_str.clone());
+            WorkspaceError::SymlinkEscape {
+                path,
+                target,
+                reason,
+            }
+        }
+        other => WorkspaceError::Core(other),
+    })
+}
+
+async fn write_tree_plan_to_dir(
     root_tree: TreeId,
+    plan: ValidatedTreePlan,
     staging_dir: &Path,
     cas: &dyn CasStore,
 ) -> Result<(ProjectionManifest, BaselineIndex), WorkspaceError> {
-    let mut entries = Vec::new();
-    let mut baseline_entries = Vec::new();
-    let mut stack = vec![TraversalFrame {
-        tree_id: root_tree,
-        parent_rel: None,
-        ancestors: vec![root_tree],
-    }];
+    let mut entries = Vec::with_capacity(plan.blobs.len() + plan.symlinks.len());
+    let mut baseline_entries = Vec::with_capacity(plan.blobs.len() + plan.symlinks.len());
 
-    while let Some(frame) = stack.pop() {
-        let tree: Tree = cas.get_tree(&frame.tree_id).await?;
-        for entry in tree.entries() {
-            validate_segment(&entry.name)?;
-            validate_entry_mode(entry)?;
-            let rel_path = join_rel_path(frame.parent_rel.as_ref(), &entry.name)?;
-            let abs_path = staging_dir.join(rel_path.as_str());
-
-            match entry.kind {
-                EntryKind::Tree { id } => {
-                    fs::create_dir_all(&abs_path).map_err(|err| {
-                        WorkspaceError::io_path("create projected dir", &abs_path, err)
-                    })?;
-                    push_child_frame(&mut stack, &frame.ancestors, id, rel_path)?;
-                }
-                EntryKind::Blob { id, size } => {
-                    let bytes = cas.get_blob(&id).await?;
-                    let actual_size = u64::try_from(bytes.len()).map_err(|_| {
-                        WorkspaceError::ManifestCorrupted("blob size overflow".to_owned())
-                    })?;
-                    if actual_size != size {
-                        return Err(WorkspaceError::ManifestCorrupted(format!(
-                            "blob `{id}` at `{rel_path}` size mismatch: tree recorded {size} bytes, CAS returned {actual_size}"
-                        )));
-                    }
-                    let mtime_ns = write_projected_file(&abs_path, &bytes, entry.mode)?;
-                    baseline_entries.push(BaselineEntry {
-                        path: rel_path.clone(),
-                        size,
-                        mtime_ns,
-                        is_symlink: false,
-                    });
-                    entries.push((rel_path, id, size, entry.mode));
-                }
-                EntryKind::Symlink { target } => {
-                    let bytes = cas.get_blob(&target).await?;
-                    let target_str = parse_symlink_bytes(&rel_path, &bytes)?;
-                    validate_symlink_target(&rel_path, target_str)?;
-                    create_symlink(Path::new(target_str), &abs_path)?;
-                    let meta = fs::symlink_metadata(&abs_path).map_err(|err| {
-                        WorkspaceError::io_path("stat projected symlink", &abs_path, err)
-                    })?;
-                    let mtime_ns = metadata_mtime_ns(&meta, &abs_path)?;
-                    let size = u64::try_from(bytes.len()).map_err(|_| {
-                        WorkspaceError::ManifestCorrupted("symlink target size overflow".to_owned())
-                    })?;
-                    baseline_entries.push(BaselineEntry {
-                        path: rel_path.clone(),
-                        size: meta.len(),
-                        mtime_ns,
-                        is_symlink: true,
-                    });
-                    entries.push((rel_path, target, size, FileMode::Symlink));
-                }
-            }
-        }
+    for dir_rel in plan.dirs {
+        let abs_path = staging_dir.join(dir_rel.as_str());
+        fs::create_dir_all(&abs_path)
+            .map_err(|err| WorkspaceError::io_path("create projected dir", &abs_path, err))?;
     }
 
+    for blob in plan.blobs {
+        let abs_path = staging_dir.join(blob.path.as_str());
+        let bytes = cas.get_blob(&blob.id).await?;
+        let actual_size = u64::try_from(bytes.len())
+            .map_err(|_| WorkspaceError::ManifestCorrupted("blob size overflow".to_owned()))?;
+        if actual_size != blob.size {
+            return Err(WorkspaceError::ManifestCorrupted(format!(
+                "blob `{}` at `{}` size mismatch: tree recorded {} bytes, CAS returned {actual_size}",
+                blob.id, blob.path, blob.size
+            )));
+        }
+        let mtime_ns = write_projected_file(&abs_path, &bytes, blob.mode)?;
+        baseline_entries.push(BaselineEntry {
+            path: blob.path.clone(),
+            size: blob.size,
+            mtime_ns,
+            is_symlink: false,
+            ino: None,
+            ctime_ns: None,
+            mode_exec: blob.mode == FileMode::Executable,
+            blob_id: Some(blob.id),
+        });
+        entries.push((blob.path, blob.id, blob.size, blob.mode));
+    }
+
+    for sym in plan.symlinks {
+        let abs_path = staging_dir.join(sym.path.as_str());
+        create_symlink(Path::new(&sym.target_str), &abs_path)?;
+        let meta = fs::symlink_metadata(&abs_path)
+            .map_err(|err| WorkspaceError::io_path("stat projected symlink", &abs_path, err))?;
+        let mtime_ns = metadata_mtime_ns(&meta, &abs_path)?;
+        baseline_entries.push(BaselineEntry {
+            path: sym.path.clone(),
+            size: meta.len(),
+            mtime_ns,
+            is_symlink: true,
+            ino: None,
+            ctime_ns: None,
+            mode_exec: false,
+            blob_id: Some(sym.target_id),
+        });
+        entries.push((sym.path, sym.target_id, sym.size, FileMode::Symlink));
+    }
+
+    let racy_cutoff_ns = Some(current_unix_ns());
     Ok((
         ProjectionManifest::new(root_tree, entries),
-        BaselineIndex::new(baseline_entries),
+        BaselineIndex::with_racy_cutoff(baseline_entries, racy_cutoff_ns),
     ))
 }
 

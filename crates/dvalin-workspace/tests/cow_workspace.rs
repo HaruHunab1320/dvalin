@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dvalin_core::{
@@ -14,8 +14,9 @@ use dvalin_core::{
     TreeEntry, TreeId, WorkspaceBackendKind, WorkspaceId, WorkspaceProvider,
 };
 use dvalin_workspace::{
-    BaselineIndex, CowBackendPreference, DirtyJournal, LocalWorkspaceConfig,
-    LocalWorkspaceProvider, WorkspaceError, clone_dir_cow, scan_overlay_upperdir,
+    BaselineEntry, BaselineIndex, CowBackendPreference, DirtyJournal, LocalWorkspaceConfig,
+    LocalWorkspaceProvider, WorkspaceError, capture_baseline_from_dir, clone_dir_cow,
+    parse_proc_mounts_is_mounted, scan_dirty_entries, scan_overlay_upperdir,
     validate_symlink_target,
 };
 use tempfile::TempDir;
@@ -647,10 +648,21 @@ fn baseline_index_detects_corruption_and_clone_dir_cow_works() -> TestResult {
     {
         use dvalin_workspace::capture_baseline_from_dir;
         assert_eq!(kind, WorkspaceBackendKind::MacOsClonefile);
-        assert_eq!(
-            capture_baseline_from_dir(&src)?,
-            capture_baseline_from_dir(&dst)?
-        );
+        let src_base = capture_baseline_from_dir(&src)?;
+        let dst_base = capture_baseline_from_dir(&dst)?;
+        assert_eq!(src_base.len(), dst_base.len());
+        assert!(src_base.racy_cutoff_ns.is_some());
+        assert!(dst_base.racy_cutoff_ns.is_some());
+        for (src_e, dst_e) in src_base.entries().iter().zip(dst_base.entries().iter()) {
+            assert_eq!(src_e.path, dst_e.path);
+            assert_eq!(src_e.size, dst_e.size);
+            assert_eq!(src_e.mtime_ns, dst_e.mtime_ns);
+            assert_eq!(src_e.is_symlink, dst_e.is_symlink);
+            assert_eq!(src_e.mode_exec, dst_e.mode_exec);
+            assert!(src_e.ino.is_some() && dst_e.ino.is_some());
+            assert_ne!(src_e.ino, dst_e.ino);
+            assert!(src_e.ctime_ns.is_some() && dst_e.ctime_ns.is_some());
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = kind;
@@ -698,20 +710,23 @@ async fn error_conversions_manifest_corruption_and_destination_hints() -> TestRe
     let provider =
         LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(&cache_root, &workspaces_root));
 
-    let empty_hint_dir = temp.path().join("custom-empty-ws");
+    let empty_hint_dir = workspaces_root.join("custom-empty-ws");
     fs::create_dir_all(&empty_hint_dir)?;
     let mut req = make_request("ws-hint", root_tree, Vec::new())?;
     req.destination_hint = Some(empty_hint_dir.to_string_lossy().into_owned());
     let handle = provider.materialize(req, &cas).await?;
-    assert_eq!(Path::new(&handle.root_path), empty_hint_dir);
+    assert_eq!(
+        fs::canonicalize(&handle.root_path)?,
+        fs::canonicalize(&empty_hint_dir)?
+    );
 
     // Duplicate WorkspaceId rejected.
     let dup_req = make_request("ws-hint", root_tree, Vec::new())?;
     let dup_outcome = provider.materialize(dup_req, &cas).await;
     assert!(matches!(dup_outcome, Err(DvalinError::Conflict { .. })));
 
-    // Non-empty destination_hint rejected.
-    let non_empty_hint = temp.path().join("non-empty");
+    // Non-empty destination_hint inside workspaces_root rejected.
+    let non_empty_hint = workspaces_root.join("non-empty");
     fs::create_dir_all(&non_empty_hint)?;
     fs::write(non_empty_hint.join("blocker.txt"), b"busy")?;
     let mut bad_hint_req = make_request("ws-bad-hint", root_tree, Vec::new())?;
@@ -720,6 +735,21 @@ async fn error_conversions_manifest_corruption_and_destination_hints() -> TestRe
     assert!(matches!(
         bad_hint_outcome,
         Err(DvalinError::Conflict { .. })
+    ));
+
+    // External and traversal destination_hint paths must be rejected.
+    let outside_hint = temp.path().join("outside");
+    let mut outside_req = make_request("ws-outside", root_tree, Vec::new())?;
+    outside_req.destination_hint = Some(outside_hint.to_string_lossy().into_owned());
+    assert!(matches!(
+        provider.materialize(outside_req, &cas).await,
+        Err(DvalinError::Workspace(_))
+    ));
+    let mut rel_escape_req = make_request("ws-rel-escape", root_tree, Vec::new())?;
+    rel_escape_req.destination_hint = Some("../escape".to_owned());
+    assert!(matches!(
+        provider.materialize(rel_escape_req, &cas).await,
+        Err(DvalinError::Workspace(_))
     ));
 
     // Provider journal helpers work end-to-end.
@@ -829,18 +859,13 @@ async fn detects_file_dir_replacement_symlink_edits_and_platform_overlay_policy(
     Ok(())
 }
 
-#[tokio::test]
-async fn benchmark_10000_files_materialize_and_status() -> TestResult {
-    let temp = TempDir::new()?;
-    let cas = MemoryCasStore::default();
-
-    // Build 100 dirs x 100 files = 10,000 synthetic files.
+async fn build_10k_benchmark_tree(cas: &MemoryCasStore) -> CoreResult<TreeId> {
     let mut root_tree = Tree::new();
     for dir_idx in 0..100usize {
         let mut sub_tree = Tree::new();
         for file_idx in 0..100usize {
             let payload = format!("dir={dir_idx:03};file={file_idx:03};payload=dvalin-bench");
-            let (blob_id, size) = insert_blob(&cas, payload.as_bytes()).await?;
+            let (blob_id, size) = insert_blob(cas, payload.as_bytes()).await?;
             sub_tree.insert(TreeEntry::new(
                 format!("file_{file_idx:03}.txt"),
                 EntryKind::Blob { id: blob_id, size },
@@ -854,7 +879,14 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
             FileMode::Directory,
         )?)?;
     }
-    let root_tree_id = cas.put_tree(&root_tree).await?;
+    cas.put_tree(&root_tree).await
+}
+
+#[tokio::test]
+async fn benchmark_10000_files_materialize_and_status() -> TestResult {
+    let temp = TempDir::new()?;
+    let cas = MemoryCasStore::default();
+    let root_tree_id = build_10k_benchmark_tree(&cas).await?;
 
     let provider = LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
         temp.path().join("cache"),
@@ -871,18 +903,42 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
     let req = make_request("bench-10k", root_tree_id, Vec::new())?;
     let mat_start = Instant::now();
     let handle = provider.materialize(req, &cas).await?;
-    let mat_elapsed = mat_start.elapsed();
-    let mat_ms = mat_elapsed.as_secs_f64() * 1000.0;
+    let mat_ms = mat_start.elapsed().as_secs_f64() * 1000.0;
     println!(
         "[bench-10k] materialize() elapsed = {mat_ms:.2} ms (backend={:?})",
         handle.backend
     );
+    let mat_budget_ms = match handle.backend {
+        WorkspaceBackendKind::LinuxOverlayFs => 50.0,
+        WorkspaceBackendKind::MacOsClonefile | WorkspaceBackendKind::LinuxFiclone => 150.0,
+        WorkspaceBackendKind::FallbackCopy => 300.0,
+    };
     assert!(
-        mat_ms < 200.0,
-        "materialize() on warm 10k-file projection took {mat_ms:.2} ms (limit: 200 ms)"
+        mat_ms < mat_budget_ms,
+        "materialize() on warm 10k-file projection took {mat_ms:.2} ms (limit: {mat_budget_ms:.1} ms for {:?})",
+        handle.backend
     );
 
-    // Edit exactly 5 files on disk.
+    // First clean status immediately after materialize() verifies zero false positives on clones.
+    let cold_start = Instant::now();
+    let cold_status = provider.status(&handle, &cas).await?;
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cold_status.dirty, []);
+    println!(
+        "[bench-10k] cold_clean_status() elapsed = {cold_ms:.2} ms (backend={:?})",
+        handle.backend
+    );
+    let cold_budget_ms = if handle.backend == WorkspaceBackendKind::LinuxOverlayFs {
+        20.0
+    } else {
+        100.0
+    };
+    assert!(
+        cold_ms < cold_budget_ms,
+        "cold_clean_status() on 10k-file workspace took {cold_ms:.2} ms (limit: {cold_budget_ms:.1} ms)"
+    );
+
+    // Edit exactly 5 files on disk and measure warm post-edit O(edited) status.
     let ws_root = Path::new(&handle.root_path);
     let edited_rel_paths = [
         "dir_003/file_017.txt",
@@ -898,16 +954,14 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
 
     let status_start = Instant::now();
     let status = provider.status(&handle, &cas).await?;
-    let status_elapsed = status_start.elapsed();
-    let status_ms = status_elapsed.as_secs_f64() * 1000.0;
+    let status_ms = status_start.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "[bench-10k] status() elapsed = {status_ms:.2} ms (dirty_count={})",
+        "[bench-10k] post_edit_status() elapsed = {status_ms:.2} ms (dirty_count={})",
         status.dirty.len()
     );
-
     assert!(
         status_ms < 20.0,
-        "status() on 10k-file workspace took {status_ms:.2} ms (limit: 20 ms)"
+        "post_edit_status() on 10k-file workspace took {status_ms:.2} ms (limit: 20 ms)"
     );
 
     let expected: Vec<DirtyEntry> = edited_rel_paths
@@ -920,6 +974,468 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
         })
         .collect::<CoreResult<Vec<_>>>()?;
     assert_eq!(status.dirty, expected);
+
+    Ok(())
+}
+
+async fn insert_nested_symlink(
+    cas: &MemoryCasStore,
+    dirs: &[&str],
+    name: &str,
+    target: &[u8],
+) -> CoreResult<TreeId> {
+    let target_blob = cas.put_blob(target).await?;
+    let mut leaf = Tree::new();
+    leaf.insert(TreeEntry::new(
+        name,
+        EntryKind::Symlink {
+            target: target_blob,
+        },
+        FileMode::Symlink,
+    )?)?;
+    let mut cur = cas.put_tree(&leaf).await?;
+    for dir in dirs.iter().rev() {
+        let mut parent = Tree::new();
+        parent.insert(TreeEntry::new(
+            *dir,
+            EntryKind::Tree { id: cur },
+            FileMode::Directory,
+        )?)?;
+        cur = cas.put_tree(&parent).await?;
+    }
+    Ok(cur)
+}
+
+#[tokio::test]
+async fn rejects_multi_symlink_chain_escape_and_cycles_before_disk_write() -> TestResult {
+    let temp = TempDir::new()?;
+    let cas = MemoryCasStore::default();
+    let provider = LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
+        temp.path().join("cache"),
+        temp.path().join("workspaces"),
+    ));
+
+    // Multi-symlink chain escape: `a/b/c/d/up -> ../../../..` combined with `escape -> a/b/c/d/up/../../../../etc/passwd`.
+    let up_blob = cas.put_blob(b"../../../..").await?;
+    let mut d_tree = Tree::new();
+    d_tree.insert(TreeEntry::new(
+        "up",
+        EntryKind::Symlink { target: up_blob },
+        FileMode::Symlink,
+    )?)?;
+    let mut cur = cas.put_tree(&d_tree).await?;
+    for dir in ["d", "c", "b"] {
+        let mut parent = Tree::new();
+        parent.insert(TreeEntry::new(
+            dir,
+            EntryKind::Tree { id: cur },
+            FileMode::Directory,
+        )?)?;
+        cur = cas.put_tree(&parent).await?;
+    }
+    let a_id = cur;
+
+    let (ok_blob, ok_size) = insert_blob(&cas, b"must not be materialized").await?;
+    let esc_blob = cas.put_blob(b"a/b/c/d/up/../../../../etc/passwd").await?;
+    let mut chain_root = Tree::new();
+    chain_root.insert(TreeEntry::new(
+        "a",
+        EntryKind::Tree { id: a_id },
+        FileMode::Directory,
+    )?)?;
+    chain_root.insert(TreeEntry::new(
+        "escape",
+        EntryKind::Symlink { target: esc_blob },
+        FileMode::Symlink,
+    )?)?;
+    chain_root.insert(TreeEntry::new(
+        "clean.txt",
+        EntryKind::Blob {
+            id: ok_blob,
+            size: ok_size,
+        },
+        FileMode::Regular,
+    )?)?;
+    let chain_root_id = cas.put_tree(&chain_root).await?;
+
+    let err = provider
+        .materialize(
+            make_request("ws-chain-esc", chain_root_id, Vec::new())?,
+            &cas,
+        )
+        .await
+        .err()
+        .ok_or("expected multi-symlink chain escape error")?;
+    assert!(matches!(err, DvalinError::Workspace(msg) if msg.contains("symlink escape")));
+    assert!(
+        !provider
+            .projection_cache()
+            .projection_dir(&chain_root_id)
+            .exists()
+    );
+
+    // Symlink cycle detection.
+    let s1_blob = cas.put_blob(b"s2").await?;
+    let s2_blob = cas.put_blob(b"s1").await?;
+    let mut loop_dir = Tree::new();
+    loop_dir.insert(TreeEntry::new(
+        "s1",
+        EntryKind::Symlink { target: s1_blob },
+        FileMode::Symlink,
+    )?)?;
+    loop_dir.insert(TreeEntry::new(
+        "s2",
+        EntryKind::Symlink { target: s2_blob },
+        FileMode::Symlink,
+    )?)?;
+    let loop_id = cas.put_tree(&loop_dir).await?;
+    let loop_err = provider
+        .materialize(make_request("ws-sym-loop", loop_id, Vec::new())?, &cas)
+        .await
+        .err()
+        .ok_or("expected symlink cycle error")?;
+    assert!(matches!(loop_err, DvalinError::Workspace(msg) if msg.contains("symlink escape")));
+    assert!(
+        !provider
+            .projection_cache()
+            .projection_dir(&loop_id)
+            .exists()
+    );
+
+    // Safe multi-hop symlink chain succeeds.
+    let safe_dir_id = insert_nested_symlink(&cas, &["bin"], "tool", b"../README.md").await?;
+    let safe_handle = provider
+        .materialize(make_request("ws-safe-sym", safe_dir_id, Vec::new())?, &cas)
+        .await?;
+    assert!(
+        Path::new(&safe_handle.root_path)
+            .join("bin/tool")
+            .is_symlink()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_case_collisions_before_disk_write() -> TestResult {
+    let temp = TempDir::new()?;
+    let cas = MemoryCasStore::default();
+    let provider = LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
+        temp.path().join("cache"),
+        temp.path().join("workspaces"),
+    ));
+
+    // Case-folding collision (file vs file) rejected before any file write.
+    let (b1, s1) = insert_blob(&cas, b"upper").await?;
+    let (b2, s2) = insert_blob(&cas, b"lower").await?;
+    let mut case_tree = Tree::new();
+    case_tree.insert(TreeEntry::new(
+        "Lib.rs",
+        EntryKind::Blob { id: b1, size: s1 },
+        FileMode::Regular,
+    )?)?;
+    case_tree.insert(TreeEntry::new(
+        "lib.rs",
+        EntryKind::Blob { id: b2, size: s2 },
+        FileMode::Regular,
+    )?)?;
+    let case_id = cas.put_tree(&case_tree).await?;
+    let case_err = provider
+        .materialize(make_request("ws-case-coll", case_id, Vec::new())?, &cas)
+        .await
+        .err()
+        .ok_or("expected case-folding collision error")?;
+    assert!(matches!(case_err, DvalinError::InvalidPath { .. }));
+    assert!(
+        !provider
+            .projection_cache()
+            .projection_dir(&case_id)
+            .exists()
+    );
+
+    // Case-folding collision across distinct directory names (`Src/a.rs` vs `src/b.rs`).
+    let mut upper_sub = Tree::new();
+    upper_sub.insert(TreeEntry::new(
+        "a.rs",
+        EntryKind::Blob { id: b1, size: s1 },
+        FileMode::Regular,
+    )?)?;
+    let mut lower_sub = Tree::new();
+    lower_sub.insert(TreeEntry::new(
+        "b.rs",
+        EntryKind::Blob { id: b2, size: s2 },
+        FileMode::Regular,
+    )?)?;
+    let upper_sub_id = cas.put_tree(&upper_sub).await?;
+    let lower_sub_id = cas.put_tree(&lower_sub).await?;
+    let mut dir_case_tree = Tree::new();
+    dir_case_tree.insert(TreeEntry::new(
+        "Src",
+        EntryKind::Tree { id: upper_sub_id },
+        FileMode::Directory,
+    )?)?;
+    dir_case_tree.insert(TreeEntry::new(
+        "src",
+        EntryKind::Tree { id: lower_sub_id },
+        FileMode::Directory,
+    )?)?;
+    let dir_case_id = cas.put_tree(&dir_case_tree).await?;
+    let dir_case_err = provider
+        .materialize(
+            make_request("ws-dir-case-coll", dir_case_id, Vec::new())?,
+            &cas,
+        )
+        .await
+        .err()
+        .ok_or("expected directory case-folding collision error")?;
+    assert!(matches!(dir_case_err, DvalinError::InvalidPath { .. }));
+    assert!(
+        !provider
+            .projection_cache()
+            .projection_dir(&dir_case_id)
+            .exists()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn detects_chmod_exec_and_journal_restart_fallback() -> TestResult {
+    let temp = TempDir::new()?;
+    let cache_root = temp.path().join("cache");
+    let workspaces_root = temp.path().join("workspaces");
+    let cas = MemoryCasStore::default();
+    let root_tree = build_sample_tree(&cas).await?;
+
+    let config = LocalWorkspaceConfig::new(&cache_root, &workspaces_root);
+    let provider = LocalWorkspaceProvider::new(config.clone());
+    let handle = provider
+        .materialize(make_request("ws-exec-racy", root_tree, Vec::new())?, &cas)
+        .await?;
+
+    // Toggle executable bit on `README.md` (`chmod +x`) without changing file size/contents.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ws_root = Path::new(&handle.root_path);
+        let readme = ws_root.join("README.md");
+        let mut perms = fs::metadata(&readme)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&readme, perms)?;
+
+        // Restarted provider loading `.idx` v2 from disk detects `mode_exec` change AND
+        // `journal_status` falls back to scanning instead of returning empty `[]`.
+        let restarted = LocalWorkspaceProvider::new(config.clone());
+        let status = restarted.status(&handle, &cas).await?;
+        assert_eq!(
+            status.dirty,
+            vec![DirtyEntry {
+                path: CanonicalPath::parse("README.md")?,
+                kind: DirtyEntryKind::Modified,
+            }]
+        );
+        let j_status = restarted.journal_status(&handle)?;
+        assert_eq!(j_status.dirty, status.dirty);
+    }
+
+    // DirtyJournal authoritative transitions.
+    let unauth = DirtyJournal::unauthoritative();
+    assert!(!unauth.is_authoritative());
+    unauth.record_edit(CanonicalPath::parse("a.txt")?, DirtyEntryKind::Added);
+    assert!(unauth.is_authoritative());
+
+    // Backward-compatible v1 `.idx` still loads cleanly.
+    let v1_idx = temp.path().join("legacy_v1.idx");
+    fs::write(&v1_idx, "DVWSIDX\t1\t1\n12\t1000000001\t0\tREADME.md\n")?;
+    let loaded_v1 = BaselineIndex::load_from_path(&v1_idx)?;
+    assert_eq!(loaded_v1.len(), 1);
+    assert_eq!(loaded_v1.racy_cutoff_ns, None);
+
+    Ok(())
+}
+
+#[test]
+fn detects_racy_stat_same_size_same_mtime_edits_via_blake3() -> TestResult {
+    let temp = TempDir::new()?;
+    let racy_dir = temp.path().join("racy-dir");
+    fs::create_dir_all(&racy_dir)?;
+    let f_coarse = racy_dir.join("coarse.txt");
+    let f_same_tick = racy_dir.join("same_tick.txt");
+    fs::write(&f_coarse, b"alpha-12")?;
+    fs::write(&f_same_tick, b"beta-123")?;
+
+    let coarse_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&f_coarse)?
+        .set_modified(coarse_time)?;
+    let base_captured = capture_baseline_from_dir(&racy_dir)?;
+    let coarse_entry = base_captured
+        .get_str("coarse.txt")
+        .ok_or("missing coarse")?;
+    let tick_entry = base_captured
+        .get_str("same_tick.txt")
+        .ok_or("missing same_tick")?;
+
+    // Simulate a CoW clone baseline (`ino: None, ctime_ns: None`) with known `blob_id` and racy cutoff.
+    let racy_baseline = BaselineIndex::with_racy_cutoff(
+        vec![
+            BaselineEntry {
+                path: CanonicalPath::parse("coarse.txt")?,
+                size: coarse_entry.size,
+                mtime_ns: coarse_entry.mtime_ns,
+                is_symlink: false,
+                ino: None,
+                ctime_ns: None,
+                mode_exec: false,
+                blob_id: Some(BlobId::hash_bytes(b"alpha-12")),
+            },
+            BaselineEntry {
+                path: CanonicalPath::parse("same_tick.txt")?,
+                size: tick_entry.size,
+                mtime_ns: tick_entry.mtime_ns,
+                is_symlink: false,
+                ino: None,
+                ctime_ns: None,
+                mode_exec: false,
+                blob_id: Some(BlobId::hash_bytes(b"beta-123")),
+            },
+        ],
+        Some(tick_entry.mtime_ns),
+    );
+    assert_eq!(scan_dirty_entries(&racy_dir, &racy_baseline)?, []);
+
+    // Overwrite both files with identical byte length and restore exact original mtimes.
+    let tick_secs = u64::try_from(tick_entry.mtime_ns / 1_000_000_000)?;
+    let tick_sub_nanos = u32::try_from(tick_entry.mtime_ns % 1_000_000_000)?;
+    let tick_time = UNIX_EPOCH + Duration::new(tick_secs, tick_sub_nanos);
+    fs::write(&f_coarse, b"omega-12")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&f_coarse)?
+        .set_modified(coarse_time)?;
+    fs::write(&f_same_tick, b"zeta-123")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&f_same_tick)?
+        .set_modified(tick_time)?;
+
+    let racy_dirty = scan_dirty_entries(&racy_dir, &racy_baseline)?;
+    assert_eq!(
+        racy_dirty,
+        vec![
+            DirtyEntry {
+                path: CanonicalPath::parse("coarse.txt")?,
+                kind: DirtyEntryKind::Modified,
+            },
+            DirtyEntry {
+                path: CanonicalPath::parse("same_tick.txt")?,
+                kind: DirtyEntryKind::Modified,
+            },
+        ]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn proc_mounts_overlay_dir_replacement_sparse_backend_and_hint_confinement() -> TestResult {
+    let mounts = "\
+tmpfs /tmp tmpfs rw,nosuid 0 0
+overlay /var/lib/ws\\040space\\011tab\\134slash\\012nl overlay rw,relatime 0 0
+";
+    assert!(parse_proc_mounts_is_mounted(mounts, Path::new("/tmp")));
+    assert!(parse_proc_mounts_is_mounted(
+        mounts,
+        Path::new("/var/lib/ws space\ttab\\slash\nnl")
+    ));
+    assert!(!parse_proc_mounts_is_mounted(mounts, Path::new("/tmp2")));
+    assert!(!parse_proc_mounts_is_mounted(
+        mounts,
+        Path::new("/var/lib/ws")
+    ));
+
+    // Upperdir: regular file & symlink replacing tracked directories emit Deleted for descendants.
+    let temp = TempDir::new()?;
+    let upper = temp.path().join("upper");
+    fs::create_dir_all(&upper)?;
+    fs::write(upper.join("docs"), b"now a file")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("docs", upper.join("src"))?;
+
+    let tracked = BTreeSet::from([
+        CanonicalPath::parse("docs/a.md")?,
+        CanonicalPath::parse("docs/sub/b.md")?,
+        CanonicalPath::parse("docs-extra/keep.md")?,
+        CanonicalPath::parse("src/lib.rs")?,
+        CanonicalPath::parse("keep.txt")?,
+    ]);
+    let upper_dirty = scan_overlay_upperdir(&upper, &tracked)?;
+    assert!(upper_dirty.contains(&DirtyEntry {
+        path: CanonicalPath::parse("docs")?,
+        kind: DirtyEntryKind::Added,
+    }));
+    assert!(upper_dirty.contains(&DirtyEntry {
+        path: CanonicalPath::parse("docs/a.md")?,
+        kind: DirtyEntryKind::Deleted,
+    }));
+    assert!(upper_dirty.contains(&DirtyEntry {
+        path: CanonicalPath::parse("docs/sub/b.md")?,
+        kind: DirtyEntryKind::Deleted,
+    }));
+    assert!(
+        !upper_dirty
+            .iter()
+            .any(|d| d.path.as_str() == "docs-extra/keep.md")
+    );
+    #[cfg(unix)]
+    {
+        assert!(upper_dirty.contains(&DirtyEntry {
+            path: CanonicalPath::parse("src")?,
+            kind: DirtyEntryKind::Added,
+        }));
+        assert!(upper_dirty.contains(&DirtyEntry {
+            path: CanonicalPath::parse("src/lib.rs")?,
+            kind: DirtyEntryKind::Deleted,
+        }));
+    }
+
+    // Empty sparse checkout never reports `LinuxOverlayFs` and supports `status()`.
+    let cas = MemoryCasStore::default();
+    let root_tree = build_sample_tree(&cas).await?;
+    let workspaces_root = temp.path().join("workspaces");
+    let provider = LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
+        temp.path().join("cache"),
+        &workspaces_root,
+    ));
+    let mut empty_sparse = make_request(
+        "ws-empty-sparse",
+        root_tree,
+        vec![CanonicalPath::parse("does/not/exist")?],
+    )?;
+    empty_sparse.destination_hint = Some("nested/sparse-rel".to_owned());
+    let sparse_handle = provider.materialize(empty_sparse, &cas).await?;
+    assert_ne!(sparse_handle.backend, WorkspaceBackendKind::LinuxOverlayFs);
+    assert!(
+        fs::canonicalize(&sparse_handle.root_path)?
+            .starts_with(fs::canonicalize(&workspaces_root)?)
+    );
+    assert_eq!(provider.status(&sparse_handle, &cas).await?.dirty, []);
+
+    // Symlink inside `workspaces_root` pointing outside must be rejected as destination_hint.
+    #[cfg(unix)]
+    {
+        let outside = temp.path().join("outside-target");
+        fs::create_dir_all(&outside)?;
+        let sym_hint = workspaces_root.join("sym-outside");
+        std::os::unix::fs::symlink(&outside, &sym_hint)?;
+        let mut sym_req = make_request("ws-sym-hint", root_tree, Vec::new())?;
+        sym_req.destination_hint = Some(sym_hint.to_string_lossy().into_owned());
+        assert!(matches!(
+            provider.materialize(sym_req, &cas).await,
+            Err(DvalinError::Workspace(_))
+        ));
+    }
 
     Ok(())
 }

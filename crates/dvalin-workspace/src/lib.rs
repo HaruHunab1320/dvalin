@@ -20,8 +20,8 @@ pub mod provider;
 pub mod status;
 
 pub use cow::{
-    CowBackendPreference, OverlayLayout, clone_dir_cow, mount_overlay, scan_overlay_upperdir,
-    unmount_overlay,
+    CowBackendPreference, OverlayLayout, clone_dir_cow, mount_overlay,
+    parse_proc_mounts_is_mounted, scan_overlay_upperdir, unmount_overlay,
 };
 pub use error::WorkspaceError;
 pub use projection::{ProjectionCache, ProjectionManifest, validate_symlink_target};

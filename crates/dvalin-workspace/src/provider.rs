@@ -2,9 +2,10 @@
 //! reflinks / `OverlayFS`, and `O(edited)` dirty status scanning.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -15,6 +16,8 @@ use dvalin_core::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use crate::cow::is_path_mounted_in_proc;
 use crate::cow::{
     CowBackendPreference, clone_dir_cow_detailed, clone_entry_file, scan_overlay_upperdir,
 };
@@ -24,7 +27,7 @@ use crate::error::WorkspaceError;
 use crate::projection::{ProjectionCache, ProjectionManifest};
 use crate::status::{
     BaselineEntry, BaselineIndex, DirtyJournal, FileDiffEntry, capture_baseline_from_dir,
-    diff_workspace_files, metadata_mtime_ns, scan_dirty_entries,
+    current_unix_ns, diff_workspace_files, extract_entry_stat, scan_dirty_entries,
 };
 
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +163,7 @@ impl LocalWorkspaceProvider {
             journal.record_edit(path, kind);
             return Ok(());
         }
-        if self.index_path(workspace_id).is_file() {
+        if self.index_path(workspace_id).is_file() || self.meta_path(workspace_id).is_file() {
             let journal = DirtyJournal::new();
             journal.record_edit(path, kind);
             self.insert_journal(workspace_id.clone(), journal);
@@ -182,29 +185,44 @@ impl LocalWorkspaceProvider {
             journal.clear();
             return Ok(());
         }
-        if self.index_path(workspace_id).is_file() {
+        if self.index_path(workspace_id).is_file() || self.meta_path(workspace_id).is_file() {
+            self.insert_journal(workspace_id.clone(), DirtyJournal::new());
             return Ok(());
         }
         Err(WorkspaceError::WorkspaceNotFound(workspace_id.to_string()))
     }
 
-    /// Returns a fast zero-walk [`WorkspaceStatus`] directly from the in-memory [`DirtyJournal`].
+    /// Returns a fast zero-walk [`WorkspaceStatus`] directly from the in-memory [`DirtyJournal`],
+    /// falling back to disk scanning if the journal is absent or non-authoritative (e.g., after a
+    /// provider restart).
     ///
     /// # Errors
     ///
-    /// Returns [`WorkspaceError::WorkspaceNotFound`] if no active workspace or journal exists.
+    /// Returns [`WorkspaceError::WorkspaceNotFound`] if no active workspace exists, or
+    /// [`WorkspaceError::IoPath`] / [`WorkspaceError::ManifestCorrupted`] on fallback scan error.
     pub fn journal_status(
         &self,
         handle: &WorkspaceHandle,
     ) -> std::result::Result<WorkspaceStatus, WorkspaceError> {
-        let dirty = if let Some(journal) = self.dirty_journal(&handle.workspace_id) {
+        let dirty = if let Some(journal) = self.dirty_journal(&handle.workspace_id)
+            && journal.is_authoritative()
+        {
             journal.entries()
-        } else if self.index_path(&handle.workspace_id).is_file() {
-            Vec::new()
         } else {
-            return Err(WorkspaceError::WorkspaceNotFound(
-                handle.workspace_id.to_string(),
-            ));
+            let ws_dir = Path::new(&handle.root_path);
+            if !ws_dir.is_dir() {
+                return Err(WorkspaceError::WorkspaceNotFound(
+                    handle.workspace_id.to_string(),
+                ));
+            }
+            let baseline = self.load_baseline(&handle.workspace_id)?;
+            let record = self.load_record(&handle.workspace_id)?;
+            let scanned =
+                scan_handle_dirty(handle, ws_dir, &baseline, record.as_ref(), &self.state_root)?;
+            if self.dirty_journal(&handle.workspace_id).is_none() {
+                self.insert_journal(handle.workspace_id.clone(), DirtyJournal::unauthoritative());
+            }
+            scanned
         };
 
         Ok(WorkspaceStatus {
@@ -250,20 +268,40 @@ impl LocalWorkspaceProvider {
         &self,
         request: &MaterializeRequest,
     ) -> std::result::Result<PathBuf, WorkspaceError> {
-        match &request.destination_hint {
-            Some(hint) => {
-                if hint.trim().is_empty() {
-                    return Err(WorkspaceError::Unsupported(
-                        "destination_hint must not be empty".to_owned(),
-                    ));
-                }
-                Ok(PathBuf::from(hint))
-            }
-            None => Ok(self
+        let Some(hint) = &request.destination_hint else {
+            return Ok(self
                 .config
                 .workspaces_root
-                .join(request.workspace_id.as_str())),
+                .join(request.workspace_id.as_str()));
+        };
+
+        if hint.trim().is_empty() || hint.contains('\0') {
+            return Err(WorkspaceError::Unsupported(
+                "destination_hint must not be empty or contain NUL bytes".to_owned(),
+            ));
         }
+
+        let abs_workspaces_root = absolutize_path(&self.config.workspaces_root)?;
+        let canon_workspaces_root = canonicalize_with_missing_tail(&abs_workspaces_root)?;
+        let candidate = build_confined_candidate(&abs_workspaces_root, Path::new(hint))?;
+        let resolved = canonicalize_with_missing_tail(&candidate)?;
+
+        if !resolved.starts_with(&canon_workspaces_root) || resolved == canon_workspaces_root {
+            return Err(WorkspaceError::Unsupported(format!(
+                "destination_hint `{hint}` escapes workspaces_root `{}`",
+                self.config.workspaces_root.display()
+            )));
+        }
+
+        if let Ok(rel) = resolved.strip_prefix(&canon_workspaces_root)
+            && rel.components().next() == Some(Component::Normal(OsStr::new(".dvalin-state")))
+        {
+            return Err(WorkspaceError::Unsupported(format!(
+                "destination_hint `{hint}` cannot target `.dvalin-state`"
+            )));
+        }
+
+        Ok(resolved)
     }
 
     fn ensure_workspace_absent(
@@ -538,7 +576,9 @@ impl WorkspaceProvider for LocalWorkspaceProvider {
         };
 
         #[cfg(target_os = "linux")]
-        if backend == Some(WorkspaceBackendKind::LinuxOverlayFs) {
+        if backend == Some(WorkspaceBackendKind::LinuxOverlayFs)
+            || is_path_mounted_in_proc(&root_path)
+        {
             unmount_overlay(&root_path)?;
         }
         #[cfg(not(target_os = "linux"))]
@@ -660,25 +700,27 @@ fn materialize_full(
         let _ = fs::remove_dir_all(&overlay_dir);
         let _ = fs::remove_dir_all(ws_dir);
         let outcome = clone_dir_cow_detailed(proj_dir, ws_dir, CowBackendPreference::LinuxFiclone)?;
-        let baseline = Arc::new(capture_baseline_from_dir(ws_dir)?);
+        let mut baseline = capture_baseline_from_dir(ws_dir)?;
+        baseline.populate_blob_ids_from_manifest(manifest);
         return Ok(MaterializedTree {
             backend: outcome.backend,
             overlay_dir: None,
             overlay_upperdir: None,
-            baseline,
+            baseline: Arc::new(baseline),
         });
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = (workspace_id, state_root, manifest);
+    let _ = (workspace_id, state_root);
 
     let outcome = clone_dir_cow_detailed(proj_dir, ws_dir, pref)?;
-    let baseline =
-        if outcome.preserved_timestamps && scan_dirty_entries(ws_dir, proj_baseline)?.is_empty() {
-            Arc::clone(proj_baseline)
-        } else {
-            Arc::new(capture_baseline_from_dir(ws_dir)?)
-        };
+    let baseline = if outcome.preserved_timestamps {
+        Arc::clone(proj_baseline)
+    } else {
+        let mut captured = capture_baseline_from_dir(ws_dir)?;
+        captured.populate_blob_ids_from_manifest(manifest);
+        Arc::new(captured)
+    };
     Ok(MaterializedTree {
         backend: outcome.backend,
         overlay_dir: None,
@@ -692,11 +734,15 @@ fn baseline_from_manifest(manifest: &ProjectionManifest) -> BaselineIndex {
     let entries = manifest
         .entries
         .iter()
-        .map(|(path, _blob, size, mode)| BaselineEntry {
+        .map(|(path, blob_id, size, mode)| BaselineEntry {
             path: path.clone(),
             size: *size,
             mtime_ns: 0,
             is_symlink: *mode == FileMode::Symlink,
+            ino: None,
+            ctime_ns: None,
+            mode_exec: *mode == FileMode::Executable,
+            blob_id: Some(*blob_id),
         })
         .collect();
     BaselineIndex::new(entries)
@@ -720,11 +766,10 @@ fn materialize_sparse(
 
     let try_reflink = !matches!(pref, CowBackendPreference::FallbackCopy);
     let mut used_fallback_copy = !try_reflink;
-    let mut saw_regular_file = false;
     let mut baseline_entries = Vec::new();
 
     let matched = manifest.matching_prefixes(sparse_prefixes);
-    for &(ref rel_path, _, _, mode) in matched {
+    for &(ref rel_path, blob_id, _, mode) in matched {
         let src = proj_dir.join(rel_path.as_str());
         let dst = ws_dir.join(rel_path.as_str());
         if let Some(parent) = dst.parent() {
@@ -733,29 +778,31 @@ fn materialize_sparse(
         }
 
         let is_symlink = mode == FileMode::Symlink;
-        if !is_symlink {
-            saw_regular_file = true;
-        }
         if clone_entry_file(&src, &dst, is_symlink, try_reflink)? {
             used_fallback_copy = true;
         }
 
         let meta = fs::symlink_metadata(&dst)
             .map_err(|err| WorkspaceError::io_path("stat sparse cloned entry", &dst, err))?;
+        let stat = extract_entry_stat(&meta, &dst, is_symlink)?;
         baseline_entries.push(BaselineEntry {
             path: rel_path.clone(),
-            size: meta.len(),
-            mtime_ns: metadata_mtime_ns(&meta, &dst)?,
+            size: stat.size,
+            mtime_ns: stat.mtime_ns,
             is_symlink,
+            ino: stat.ino,
+            ctime_ns: stat.ctime_ns,
+            mode_exec: if cfg!(unix) {
+                stat.mode_exec
+            } else {
+                mode == FileMode::Executable
+            },
+            blob_id: Some(blob_id),
         });
     }
 
-    let backend = if !try_reflink || used_fallback_copy || !saw_regular_file {
-        if !try_reflink || used_fallback_copy {
-            WorkspaceBackendKind::FallbackCopy
-        } else {
-            effective_backend_kind(pref)
-        }
+    let backend = if !try_reflink || used_fallback_copy {
+        WorkspaceBackendKind::FallbackCopy
     } else if cfg!(target_os = "macos") {
         WorkspaceBackendKind::MacOsClonefile
     } else if cfg!(target_os = "linux") {
@@ -764,7 +811,110 @@ fn materialize_sparse(
         WorkspaceBackendKind::FallbackCopy
     };
 
-    Ok((backend, BaselineIndex::new(baseline_entries)))
+    Ok((
+        backend,
+        BaselineIndex::with_racy_cutoff(baseline_entries, Some(current_unix_ns())),
+    ))
+}
+
+fn absolutize_path(path: &Path) -> std::result::Result<PathBuf, WorkspaceError> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| WorkspaceError::io_path("read current directory", path, err))?
+            .join(path)
+    };
+    Ok(normalize_lexical(&joined))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn build_confined_candidate(
+    abs_workspaces_root: &Path,
+    hint_path: &Path,
+) -> std::result::Result<PathBuf, WorkspaceError> {
+    for comp in hint_path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(WorkspaceError::Unsupported(format!(
+                    "destination_hint `{}` must not contain `..` traversal components",
+                    hint_path.display()
+                )));
+            }
+            Component::Prefix(_) => {
+                return Err(WorkspaceError::Unsupported(format!(
+                    "destination_hint `{}` must not contain platform path prefixes",
+                    hint_path.display()
+                )));
+            }
+            Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    let mut out = if hint_path.is_absolute() {
+        PathBuf::new()
+    } else {
+        abs_workspaces_root.to_path_buf()
+    };
+    for comp in hint_path.components() {
+        match comp {
+            Component::RootDir | Component::Normal(_) => out.push(comp.as_os_str()),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> std::result::Result<PathBuf, WorkspaceError> {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_meta) => {
+                let mut resolved = fs::canonicalize(&cur).map_err(|err| {
+                    WorkspaceError::Unsupported(format!(
+                        "cannot resolve destination path `{}`: {err}",
+                        cur.display()
+                    ))
+                })?;
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(file_name) = cur.file_name().map(OsStr::to_os_string) else {
+                    return Err(WorkspaceError::Unsupported(format!(
+                        "cannot resolve root of destination path `{}`",
+                        path.display()
+                    )));
+                };
+                tail.push(file_name);
+                if !cur.pop() {
+                    return Err(WorkspaceError::Unsupported(format!(
+                        "cannot resolve destination path `{}`",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(WorkspaceError::io_path("stat destination path", &cur, err));
+            }
+        }
+    }
 }
 
 fn validate_sparse_backend_pref(
