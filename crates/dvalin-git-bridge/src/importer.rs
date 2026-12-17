@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dvalin_core::{
     ActorId, BlobId, CanonicalPath, CasRefOutcome, CasStore, Changeset, ChangesetBody, ChangesetId,
-    FileMode, LeafEntry, LeafKind, MAX_PATH_BYTES, MerkleTreeSnapshot, MetadataStore, RefName,
-    RepoId, TreeId, build_merkle_tree, diff_trees, validate_symlink_target,
+    FileMode, LeafEntry, LeafKind, MAX_PATH_BYTES, MerkleTreeSnapshot, MetadataStore, ObjectId,
+    RefName, RepoId, TreeId, build_merkle_tree, diff_trees, validate_symlink_target,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
@@ -269,6 +269,15 @@ impl GitImporter {
         git_head: &GitHeadInfo,
     ) -> Result<ImportReport> {
         let updated_at_ms = config.ref_updated_at_ms.unwrap_or_else(current_epoch_ms);
+        let mut owned_objects = Vec::with_capacity(state.seen_blobs.len() + state.seen_trees.len());
+        owned_objects.extend(state.seen_blobs.iter().copied().map(ObjectId::Blob));
+        owned_objects.extend(state.seen_trees.iter().copied().map(ObjectId::Tree));
+        for chunk in owned_objects.chunks(1024) {
+            self.metadata
+                .record_repo_objects(&config.repo, chunk, updated_at_ms)
+                .await?;
+        }
+
         self.commit_imported_refs(&config.repo, &state.ref_targets, updated_at_ms)
             .await?;
 

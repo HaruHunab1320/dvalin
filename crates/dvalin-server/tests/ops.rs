@@ -797,8 +797,8 @@ async fn online_gc_preserves_refs_wal_leases_and_action_cache_while_reclaiming_s
     let dry_report = run_online_gc(&cas, &store, &[], &dry_policy).await?;
     assert!(dry_report.dry_run);
     assert_eq!(dry_report.deleted_objects, 3);
-    assert!(cas.has_blob(&fx.stale_blob).await?);
-    assert!(cas.has_blob(&fx.orphan_blob).await?);
+    assert!(cas.shard_path(&ObjectId::Blob(fx.stale_blob)).is_file());
+    assert!(cas.shard_path(&ObjectId::Blob(fx.orphan_blob)).is_file());
 
     let live_report = run_online_gc(&cas, &store, &[], &policy).await?;
     assert!(!live_report.dry_run);

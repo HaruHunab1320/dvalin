@@ -11,8 +11,8 @@ use std::time::Duration;
 use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
 use dvalin_core::{
     ActorId, BlobId, CanonicalPath, CasRefOutcome, CasStore, Changeset, ChangesetBody, ChangesetId,
-    EntryKind, FileMode, LeafEntry, LeafKind, MetadataStore, RefName, RepoId, Tree, TreeId,
-    build_merkle_tree, diff_trees,
+    EntryKind, FileMode, LeafEntry, LeafKind, MetadataStore, ObjectId, RefName, RepoId, Tree,
+    TreeId, build_merkle_tree, diff_trees,
 };
 use dvalin_git_bridge::{
     GitBridgeError, GitImportConfig, GitImporter, GitMirrorConfig, GitMirrorExporter,
@@ -443,6 +443,12 @@ async fn git_bridge_roundtrip_and_async_mirror_worker() -> Result<(), BoxError> 
 
     let history = store.log_history(&ctx.repo, &head_id, 10).await?;
     assert_eq!(history.len(), 3);
+    assert_eq!(
+        store
+            .repo_owns_objects(&ctx.repo, &[ObjectId::Tree(history[0].changeset.tree)])
+            .await?,
+        vec![true]
+    );
     assert_eq!(history[0].changeset.message.trim(), "add binary fixture");
     assert_eq!(history[2].changeset.message.trim(), "initial git commit");
     assert_eq!(
