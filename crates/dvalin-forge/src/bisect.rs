@@ -19,7 +19,7 @@ use crate::action_cache::{
     ActionCache, ActionCacheError, ActionKey, ActionKeyInput, CacheTrustTier,
 };
 use crate::error::ForgeError;
-use crate::graph::{DEFAULT_CONFIG_PATH, TargetGraph, TargetSpec, TargetTier};
+use crate::graph::{DEFAULT_CONFIG_PATH, EnvLayerSpec, TargetGraph, TargetSpec, TargetTier};
 use crate::prune::{AffectedPruner, PrunePlan, hash_to_blob_id};
 use crate::sandbox::{DEFAULT_SANDBOX_TIMEOUT, WorkerError};
 use crate::worker::{WarmWorkerPool, WorkerJob, WorkerJobResult, WorkerOutputCapture};
@@ -1255,7 +1255,24 @@ pub(crate) fn make_pruner<'a>(
     }
 }
 
-pub(crate) fn compute_tree_action_keys(
+pub(crate) fn resolve_target_env_layers(
+    graph: &TargetGraph,
+    spec: &TargetSpec,
+) -> Result<Vec<EnvLayerSpec>, BisectError> {
+    let mut resolved = Vec::with_capacity(spec.env_layers.len());
+    for layer_name in &spec.env_layers {
+        let layer_spec = graph.env_layer(layer_name).ok_or_else(|| {
+            BisectError::InvalidRequest(format!(
+                "target `{}` references unknown env_layer `{layer_name}`",
+                spec.name
+            ))
+        })?;
+        resolved.push(layer_spec.clone());
+    }
+    Ok(resolved)
+}
+
+pub(crate) async fn compute_tree_action_keys(
     graph: &TargetGraph,
     tree_id: TreeId,
     lookup: &CasObjectLookup,
@@ -1272,6 +1289,7 @@ pub(crate) fn compute_tree_action_keys(
     };
     let pool_sandbox = &pool.config().default_sandbox;
 
+    let mut computed_layer_keys: BTreeMap<String, BlobId> = BTreeMap::new();
     let mut keys = BTreeMap::new();
     for spec in graph.topo_order() {
         let digest = digests.get(&spec.name).copied().ok_or_else(|| {
@@ -1295,6 +1313,36 @@ pub(crate) fn compute_tree_action_keys(
             .filter_map(|dep_name| keys.get(dep_name).map(|&key| (dep_name.clone(), key)))
             .collect();
         let importer_dep_digest = lockfile_digests.get(&spec.name).copied().flatten();
+        let mut env_layer_keys = Vec::with_capacity(spec.env_layers.len());
+        if !spec.env_layers.is_empty() {
+            let layer_cache = pool.env_layer_cache().ok_or_else(|| {
+                WorkerError::SandboxSetup(format!(
+                    "target `{}` references {} env_layer(s) but WarmWorkerPool has no EnvLayerCache configured",
+                    spec.name,
+                    spec.env_layers.len()
+                ))
+            })?;
+            for layer_name in &spec.env_layers {
+                let layer_blob = if let Some(&cached) = computed_layer_keys.get(layer_name) {
+                    cached
+                } else {
+                    let layer_spec = graph.env_layer(layer_name).ok_or_else(|| {
+                        BisectError::InvalidRequest(format!(
+                            "target `{}` references unknown env_layer `{layer_name}`",
+                            spec.name
+                        ))
+                    })?;
+                    let key = layer_cache
+                        .compute_key_for_tree(layer_spec, tree_id, pool_sandbox)
+                        .await
+                        .map_err(ForgeError::from)?;
+                    let blob = key.as_blob_id();
+                    computed_layer_keys.insert(layer_name.clone(), blob);
+                    blob
+                };
+                env_layer_keys.push((layer_name.clone(), layer_blob));
+            }
+        }
 
         let key = ActionKeyInput::new(
             &spec.name,
@@ -1307,6 +1355,7 @@ pub(crate) fn compute_tree_action_keys(
         .with_env_allowlist(allowlist)
         .with_env(env)
         .with_importer_dep_digest(importer_dep_digest)
+        .with_env_layer_keys(env_layer_keys)
         .compute_key()?;
 
         keys.insert(spec.name.clone(), key);
@@ -1381,7 +1430,8 @@ pub(crate) async fn evaluate_commit_targets(
         cfg.worker_pool,
         cfg.default_env,
         cfg.config_path,
-    )?;
+    )
+    .await?;
 
     let mut failed_targets = Vec::new();
     let mut failed_set = BTreeSet::new();
@@ -1500,6 +1550,7 @@ async fn run_worker_job(
         declared_outputs: spec.outputs.clone(),
     };
 
+    let env_layers = resolve_target_env_layers(cfg.graph, spec)?;
     let job = WorkerJob::new(
         job_id,
         spec.name.clone(),
@@ -1509,6 +1560,8 @@ async fn run_worker_job(
     )
     .with_env_allowlist(spec.env_allowlist.clone())
     .with_extra_env(cfg.default_env.clone())
+    .with_env_layers(env_layers)
+    .with_trust_tier(cfg.trust_tier)
     .with_timeout(timeout)
     .with_output_capture(capture);
 

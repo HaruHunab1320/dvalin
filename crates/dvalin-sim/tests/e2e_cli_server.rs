@@ -14,16 +14,17 @@ use dvalin_cli::{
 };
 use dvalin_core::{
     ActorId, CanonicalPath, CapabilityScope, CasStore, ChangesetId, DeltaKind, FileMode,
-    MetadataStore, PathDelta, Permission, RefName, RepoId, WorkspaceStatus,
+    MetadataStore, PathDelta, Permission, RefName, RepoId, WorkspaceProvider, WorkspaceStatus,
 };
 use dvalin_forge::action_cache::ActionCache;
 use dvalin_forge::dispatcher::{
     CoordinatorClient, CoordinatorClientConfig, DEFAULT_OPERATOR_ENV_CEILING, DispatchSource,
-    WorkerDispatcher, WorkerDispatcherConfig,
+    JobDispatchReport, WorkerDispatcher, WorkerDispatcherConfig,
 };
+use dvalin_forge::env_layer::{EnvLayerCache, EnvLayerCacheConfig};
 use dvalin_forge::sandbox::SandboxConfig;
 use dvalin_forge::worker::{WarmWorkerPool, WorkerPoolConfig};
-use dvalin_git_bridge::{GitImportConfig, GitImporter};
+use dvalin_git_bridge::{GitImportConfig, GitImporter, GitMirrorConfig, GitMirrorExporter};
 use dvalin_proto::v1::{
     AffectedPathsResponse, BlamePathResponse, CliExitCode, CliJsonEnvelope, CommitRequest,
     DiffChangesetsResponse, ForgeJobRecord, ForgeJobSpec, ForgeJobStatus, ForgeJobSubmitRequest,
@@ -791,9 +792,14 @@ fn build_pilot_worker_dispatcher(
     let cache_dir = worker_root.join("worker-cache");
     let ws_dir = worker_root.join("worker-workspaces");
     let action_cache = ActionCache::new(&cache_dir, Arc::clone(&worker_cas) as Arc<dyn CasStore>)?;
-    let ws_provider = Arc::new(LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
-        &cache_dir, &ws_dir,
-    )));
+    let ws_provider: Arc<dyn WorkspaceProvider> = Arc::new(LocalWorkspaceProvider::new(
+        LocalWorkspaceConfig::new(&cache_dir, &ws_dir),
+    ));
+    let env_layer_cache = EnvLayerCache::new(
+        EnvLayerCacheConfig::new(&cache_dir),
+        Arc::clone(&worker_cas) as Arc<dyn CasStore>,
+        Arc::clone(&ws_provider),
+    )?;
     let ceiling: Vec<String> = DEFAULT_OPERATOR_ENV_CEILING
         .iter()
         .map(|s| (*s).to_owned())
@@ -804,7 +810,8 @@ fn build_pilot_worker_dispatcher(
         WorkerPoolConfig::new(1).with_default_sandbox(sandbox),
         Arc::clone(&worker_cas) as Arc<dyn CasStore>,
         ws_provider,
-    )?;
+    )?
+    .with_env_layer_cache(env_layer_cache);
     let client = CoordinatorClient::new(
         CoordinatorClientConfig::new(base_url)
             .with_token(Some(bearer.to_owned()))
@@ -948,6 +955,369 @@ async fn live_git_import_dvalind_and_worker_dispatcher_e2e() -> TestResult {
         "PullRequest job must not write entries into Main trust tier `{}`",
         main_tier_dir.display()
     );
+
+    worker.pool.shutdown().await?;
+    server.handle.shutdown().await?;
+    Ok(())
+}
+
+fn m7_pnpm_lock_v9(alpha_ver: &str, beta_ver: &str) -> String {
+    format!(
+        "lockfileVersion: '9.0'
+importers:
+  packages/a:
+    dependencies:
+      left-pad:
+        specifier: ^{alpha_ver}
+        version: {alpha_ver}
+  packages/b:
+    dependencies:
+      tiny-pkg:
+        specifier: ^{beta_ver}
+        version: {beta_ver}
+packages:
+  left-pad@{alpha_ver}:
+    resolution: {{integrity: sha512-leftpad-{alpha_ver}==}}
+  tiny-pkg@{beta_ver}:
+    resolution: {{integrity: sha512-tiny-{beta_ver}==}}
+snapshots:
+  left-pad@{alpha_ver}: {{}}
+  tiny-pkg@{beta_ver}: {{}}
+"
+    )
+}
+
+fn seed_m7_monorepo_commits(
+    git_dir: &Path,
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    fs::create_dir_all(git_dir.join("packages/a"))?;
+    fs::create_dir_all(git_dir.join("packages/b"))?;
+    run_git_cmd(git_dir, &["init", "-b", "main"])?;
+    run_git_cmd(git_dir, &["config", "user.name", "Dvalin Pilot"])?;
+    run_git_cmd(git_dir, &["config", "user.email", "pilot@example.org"])?;
+
+    let dvalin_toml = r#"[forge]
+default_timeout_secs = 30
+
+[forge.lockfiles.pnpm]
+kind = "pnpm"
+path = "pnpm-lock.yaml"
+
+[env_layers.js-deps]
+key_files = ["package.json"]
+install_command = ["/bin/sh", "-c", "mkdir -p node_modules/.pnpm/lib@1.0 && cp package.json node_modules/.pnpm/lib@1.0/index.js && ln -s .pnpm/lib@1.0/index.js node_modules/lib"]
+mount_paths = ["node_modules"]
+mode = "cow"
+env_allowlist = ["PATH"]
+
+[targets.pkg-a]
+tier = "fast"
+sources = ["packages/a/**"]
+outputs = ["out/a.txt"]
+env_layers = ["js-deps"]
+env_allowlist = ["PATH"]
+command = ["/bin/sh", "-c", "mkdir -p out && test -L node_modules/lib && cat node_modules/lib packages/a/src.txt | tee out/a.txt"]
+
+[targets.pkg-a.lockfile]
+name = "pnpm"
+importer = "packages/a"
+
+[targets.pkg-b]
+tier = "fast"
+sources = ["packages/b/**"]
+outputs = ["out/b.txt"]
+env_layers = ["js-deps"]
+env_allowlist = ["PATH"]
+command = ["/bin/sh", "-c", "mkdir -p out && test -L node_modules/lib && cat node_modules/lib packages/b/src.txt | tee out/b.txt"]
+
+[targets.pkg-b.lockfile]
+name = "pnpm"
+importer = "packages/b"
+"#;
+
+    fs::write(git_dir.join("dvalin.toml"), dvalin_toml)?;
+    fs::write(git_dir.join("package.json"), b"{\"env\":\"v1\"}\n")?;
+    fs::write(git_dir.join("packages/a/src.txt"), b"a-v1\n")?;
+    fs::write(git_dir.join("packages/b/src.txt"), b"b-v1\n")?;
+    fs::write(
+        git_dir.join("pnpm-lock.yaml"),
+        m7_pnpm_lock_v9("1.0.0", "1.0.0"),
+    )?;
+    run_git_cmd(git_dir, &["add", "-A"])?;
+    run_git_cmd(git_dir, &["commit", "-m", "c1: initial m7 monorepo"])?;
+    let c1_sha = run_git_cmd(git_dir, &["rev-parse", "HEAD"])?;
+
+    // c2: bump only packages/a dependency in pnpm-lock.yaml
+    fs::write(
+        git_dir.join("pnpm-lock.yaml"),
+        m7_pnpm_lock_v9("2.0.0", "1.0.0"),
+    )?;
+    run_git_cmd(git_dir, &["add", "pnpm-lock.yaml"])?;
+    run_git_cmd(git_dir, &["commit", "-m", "c2: bump left-pad in pkg-a"])?;
+    let c2_sha = run_git_cmd(git_dir, &["rev-parse", "HEAD"])?;
+
+    // c3: update package.json (key_files for js-deps env_layer) without touching packages/b
+    fs::write(git_dir.join("package.json"), b"{\"env\":\"v2\"}\n")?;
+    run_git_cmd(git_dir, &["add", "package.json"])?;
+    run_git_cmd(
+        git_dir,
+        &["commit", "-m", "c3: bump env-layer package.json"],
+    )?;
+    let c3_sha = run_git_cmd(git_dir, &["rev-parse", "HEAD"])?;
+
+    Ok((c1_sha, c2_sha, c3_sha))
+}
+
+fn dir_has_entries(path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    Ok(fs::read_dir(path)?.next().is_some())
+}
+
+async fn verify_m7_mirror_roundtrip(
+    server: &LiveTlsServer,
+    git_dir: &Path,
+    main_ref: RefName,
+) -> TestResult {
+    let mirror_root = tempfile::tempdir()?;
+    let staging_git = mirror_root.path().join("staging.git");
+    let bare_remote = mirror_root.path().join("remote.git");
+    run_git_cmd(
+        mirror_root.path(),
+        &["init", "--bare", "-b", "main", "remote.git"],
+    )?;
+    let exporter = GitMirrorExporter::new(
+        Arc::clone(&server.cas) as Arc<dyn CasStore>,
+        Arc::clone(&server.store) as Arc<dyn MetadataStore>,
+    );
+    let export_report = exporter
+        .export(
+            &GitMirrorConfig::new(
+                server.repo.clone(),
+                staging_git,
+                mirror_root.path().join("watermark.json"),
+            )
+            .with_refs(vec![main_ref])
+            .with_remote(Some(bare_remote.display().to_string())),
+        )
+        .await?;
+    assert_eq!(export_report.commits_exported, 3);
+    assert!(export_report.pushed);
+
+    let fresh_clone = mirror_root.path().join("fresh_clone");
+    run_git_cmd(
+        mirror_root.path(),
+        &[
+            "clone",
+            "-b",
+            "main",
+            &bare_remote.display().to_string(),
+            &fresh_clone.display().to_string(),
+        ],
+    )?;
+    assert_eq!(
+        run_git_cmd(&fresh_clone, &["rev-list", "--count", "HEAD"])?,
+        "3"
+    );
+    for rel in [
+        "dvalin.toml",
+        "pnpm-lock.yaml",
+        "package.json",
+        "packages/a/src.txt",
+        "packages/b/src.txt",
+    ] {
+        assert_eq!(
+            fs::read(fresh_clone.join(rel))?,
+            fs::read(git_dir.join(rel))?,
+            "mirrored file mismatch for {rel}"
+        );
+    }
+    Ok(())
+}
+
+async fn submit_and_run_m7_pr_job(
+    http: &reqwest::Client,
+    base_url: &str,
+    worker_bearer: &str,
+    worker: &PilotWorkerHarness,
+    spec: ForgeJobSpec,
+) -> Result<JobDispatchReport, Box<dyn std::error::Error>> {
+    let submitted = submit_forge_job_http(http, base_url, worker_bearer, spec).await?;
+    let reports = worker.dispatcher.run_once(4).await?;
+    assert_eq!(reports.len(), 1);
+    let report = reports
+        .into_iter()
+        .next()
+        .ok_or("expected single JobDispatchReport from run_once")?;
+    assert_eq!(report.job_id, submitted.job_id);
+    assert_eq!(report.status, ForgeJobStatus::Passed);
+    Ok(report)
+}
+
+async fn verify_m7_forge_jobs(
+    server: &LiveTlsServer,
+    worker: &PilotWorkerHarness,
+    http: &reqwest::Client,
+    base_url: &str,
+    worker_bearer: &str,
+    commit_trees: [dvalin_core::TreeId; 3],
+) -> TestResult {
+    let [c1_tree, c2_tree, c3_tree] = commit_trees;
+    let main_ref = RefName::parse("refs/heads/main")?;
+    let actor = ActorId::parse("agent:m7-worker")?;
+    let make_spec = |base_tree, head_tree, targets| ForgeJobSpec {
+        repo: server.repo.clone(),
+        target_ref: main_ref.clone(),
+        base_tree,
+        head_tree,
+        trust_tier: ForgeTrustTier::Pr,
+        requested_by: actor.clone(),
+        targets,
+    };
+
+    // 1. Initial PR job on c1: runs both pkg-a and pkg-b, hydrating js-deps under pr/.
+    let rep1 = submit_and_run_m7_pr_job(
+        http,
+        base_url,
+        worker_bearer,
+        worker,
+        make_spec(None, c1_tree, Vec::new()),
+    )
+    .await?;
+    assert_eq!(rep1.outcomes.len(), 2);
+    assert!(
+        rep1.outcomes
+            .iter()
+            .all(|o| o.exit_code == 0 && !o.cache_hit)
+    );
+    let b_out_1 = rep1
+        .outcomes
+        .iter()
+        .find(|o| o.target_name == "pkg-b")
+        .ok_or("missing pkg-b outcome in job1")?;
+    let b_stdout_1 = server.cas.get_blob(&b_out_1.stdout_blob).await?;
+    let b_stdout_1_str = String::from_utf8_lossy(&b_stdout_1);
+    assert!(
+        b_stdout_1_str.contains("\"env\":\"v1\"") && b_stdout_1_str.contains("b-v1"),
+        "expected env-layer v1 symlink + src in pkg-b stdout, got: {b_stdout_1_str}"
+    );
+    assert!(dir_has_entries(&worker.cache_dir.join("env-layers/pr"))?);
+    assert!(!dir_has_entries(&worker.cache_dir.join("env-layers/main"))?);
+    assert!(!dir_has_entries(&worker.cache_dir.join("actions/main"))?);
+
+    // 2. Diff PR job c1 -> c2: pnpm lockfile bumped only pkg-a, so pkg-b must be pruned out.
+    let rep2 = submit_and_run_m7_pr_job(
+        http,
+        base_url,
+        worker_bearer,
+        worker,
+        make_spec(Some(c1_tree), c2_tree, Vec::new()),
+    )
+    .await?;
+    assert_eq!(rep2.outcomes.len(), 1);
+    assert_eq!(rep2.outcomes[0].target_name, "pkg-a");
+    assert_eq!(rep2.outcomes[0].exit_code, 0);
+    assert!(!rep2.outcomes[0].cache_hit);
+
+    // 3. Explicit PR job requesting pkg-b on c2: must be a warm ActionCache hit across lockfile bump.
+    let rep3 = submit_and_run_m7_pr_job(
+        http,
+        base_url,
+        worker_bearer,
+        worker,
+        make_spec(None, c2_tree, vec!["pkg-b".to_owned()]),
+    )
+    .await?;
+    assert_eq!(rep3.outcomes.len(), 1);
+    assert_eq!(rep3.outcomes[0].target_name, "pkg-b");
+    assert!(
+        rep3.outcomes[0].cache_hit,
+        "pkg-b on c2 should hit ActionCache when only pkg-a's lockfile subgraph changed"
+    );
+
+    // 4. Explicit PR job requesting pkg-b on c3: package.json changed js-deps EnvLayerKey -> miss + v2.
+    let rep4 = submit_and_run_m7_pr_job(
+        http,
+        base_url,
+        worker_bearer,
+        worker,
+        make_spec(None, c3_tree, vec!["pkg-b".to_owned()]),
+    )
+    .await?;
+    assert_eq!(rep4.outcomes.len(), 1);
+    assert_eq!(rep4.outcomes[0].target_name, "pkg-b");
+    assert!(
+        !rep4.outcomes[0].cache_hit,
+        "env_layer key_files change must invalidate ActionKey"
+    );
+    let b_stdout_4 = server.cas.get_blob(&rep4.outcomes[0].stdout_blob).await?;
+    let b_stdout_4_str = String::from_utf8_lossy(&b_stdout_4);
+    assert!(
+        b_stdout_4_str.contains("\"env\":\"v2\"") && b_stdout_4_str.contains("b-v1"),
+        "expected env-layer v2 symlink in pkg-b stdout, got: {b_stdout_4_str}"
+    );
+    assert!(!dir_has_entries(&worker.cache_dir.join("env-layers/main"))?);
+    assert!(!dir_has_entries(&worker.cache_dir.join("actions/main"))?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_m7_git_delta_import_lockfile_prune_env_layer_and_mirror_e2e() -> TestResult {
+    let server = boot_live_tls_server_inner(true).await?;
+    let git_dir = tempfile::tempdir()?;
+    let (c1_sha, c2_sha, c3_sha) = seed_m7_monorepo_commits(git_dir.path())?;
+
+    let importer = GitImporter::new(
+        Arc::clone(&server.cas) as Arc<dyn CasStore>,
+        Arc::clone(&server.store) as Arc<dyn MetadataStore>,
+    );
+    let import_report = importer
+        .import(&GitImportConfig::new(server.repo.clone(), git_dir.path()).with_full_tree(false))
+        .await?;
+    assert_eq!(import_report.commits_imported, 3);
+
+    let mut commit_trees = Vec::with_capacity(3);
+    for sha in [&c1_sha, &c2_sha, &c3_sha] {
+        let cs_id = import_report
+            .changeset_for_git(sha)
+            .ok_or("missing imported changeset")?;
+        let stored = server
+            .store
+            .get_changeset(&server.repo, &cs_id)
+            .await?
+            .ok_or("missing changeset in sqlite")?;
+        commit_trees.push(stored.changeset.tree);
+    }
+
+    let worker_bearer = mint_token_str(
+        &server.issuer,
+        &server.repo,
+        "agent:m7-worker",
+        BTreeSet::from([Permission::Read, Permission::Write, Permission::Worker]),
+    )?;
+    let http = build_tls_test_http(&server.ca_cert_path)?;
+    let base_url = server.handle.base_url();
+
+    let worker_root = tempfile::tempdir()?;
+    let worker = build_pilot_worker_dispatcher(
+        &base_url,
+        &server.ca_cert_path,
+        &worker_bearer,
+        worker_root.path(),
+    )?;
+
+    verify_m7_forge_jobs(
+        &server,
+        &worker,
+        &http,
+        &base_url,
+        &worker_bearer,
+        [commit_trees[0], commit_trees[1], commit_trees[2]],
+    )
+    .await?;
+
+    verify_m7_mirror_roundtrip(&server, git_dir.path(), RefName::parse("refs/heads/main")?).await?;
 
     worker.pool.shutdown().await?;
     server.handle.shutdown().await?;

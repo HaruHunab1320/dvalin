@@ -36,7 +36,7 @@ use tokio::sync::oneshot;
 use crate::action_cache::{ActionCache, ActionCacheError, CacheTrustTier};
 use crate::bisect::{
     BisectError, CasObjectLookup, compute_tree_action_keys, load_target_graph_from_tree,
-    make_pruner,
+    make_pruner, resolve_target_env_layers,
 };
 use crate::error::ForgeError;
 use crate::graph::{TargetGraph, TargetSpec};
@@ -1522,7 +1522,8 @@ impl WorkerDispatcher {
             &self.pool,
             &BTreeMap::new(),
             effective_cfg_path,
-        )?;
+        )
+        .await?;
 
         let trust_tier = CacheTrustTier::from(job.spec.trust_tier);
         let mut outcomes = Vec::with_capacity(selected_targets.len());
@@ -1531,7 +1532,14 @@ impl WorkerDispatcher {
 
         for spec in selected_targets {
             let outcome = self
-                .run_or_hydrate_target(job, &spec, &action_keys, trust_tier, &mut failed_targets)
+                .run_or_hydrate_target(
+                    job,
+                    &graph,
+                    &spec,
+                    &action_keys,
+                    trust_tier,
+                    &mut failed_targets,
+                )
                 .await?;
             stdio_blobs.push(outcome.stdout_blob);
             stdio_blobs.push(outcome.stderr_blob);
@@ -1613,6 +1621,7 @@ impl WorkerDispatcher {
     async fn run_or_hydrate_target(
         &self,
         job: &ClaimedForgeJob,
+        graph: &TargetGraph,
         spec: &TargetSpec,
         action_keys: &BTreeMap<String, crate::action_cache::ActionKey>,
         trust_tier: CacheTrustTier,
@@ -1668,6 +1677,7 @@ impl WorkerDispatcher {
             trust_tier,
             declared_outputs: spec.outputs.clone(),
         };
+        let env_layers = resolve_target_env_layers(graph, spec)?;
         let worker_job = WorkerJob::new(
             format!("{}-{}", job.job_id, spec.name),
             spec.name.clone(),
@@ -1676,6 +1686,8 @@ impl WorkerDispatcher {
             spec.command.clone(),
         )
         .with_env_allowlist(spec.env_allowlist.clone())
+        .with_env_layers(env_layers)
+        .with_trust_tier(trust_tier)
         .with_timeout(timeout)
         .with_output_capture(capture);
 

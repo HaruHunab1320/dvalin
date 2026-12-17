@@ -29,7 +29,8 @@ pub use dispatcher::{
     sanitize_env_ceiling,
 };
 pub use env_layer::{
-    DEFAULT_MAX_ENV_LAYER_BYTES, ENV_LAYER_DOMAIN_PREFIX, EnvLayerError, EnvLayerKey,
+    DEFAULT_MAX_ENV_LAYER_BYTES, ENV_LAYER_DOMAIN_PREFIX, EnvLayerCache, EnvLayerCacheConfig,
+    EnvLayerError, EnvLayerHydrationStats, EnvLayerKey,
 };
 pub use error::{ForgeError, Result};
 pub use graph::{
@@ -47,8 +48,10 @@ pub use hooks::{
     PAYLOAD_FILE_ARG_PLACEHOLDER, PAYLOAD_FILE_ENV_VAR, ProposedFilePatch, TriageDisposition,
 };
 pub use lockfile::{
-    GenericLockfileAnalyzer, LOCKFILE_IMPORTER_DOMAIN, LockfileAnalyzer, LockfileDigestMap,
-    LockfileError, LockfileRegistry,
+    CargoLockfileAnalyzer, GenericLockfileAnalyzer, LOCKFILE_IMPORTER_DOMAIN, LockfileAnalyzer,
+    LockfileDigestMap, LockfileError, LockfileRegistry, MAX_YAML_DEPTH, MAX_YAML_NODES,
+    NpmLockfileAnalyzer, PnpmLockfileAnalyzer, UvLockfileAnalyzer, YamlDocument, YamlValue,
+    compute_importer_digest, digest_bytes,
 };
 pub use prune::{AffectedPruner, PrunePlan, compute_target_digest, hash_to_blob_id};
 pub use queue::{
