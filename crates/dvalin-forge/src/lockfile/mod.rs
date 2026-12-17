@@ -1,8 +1,15 @@
 //! Pluggable dependency lockfile analysis (`LockfileAnalyzer`) for per-package CI pruning.
 //!
 //! Built-in analyzers resolve per-importer dependency subgraphs for `pnpm` (`v6`/`v9`),
-//! `cargo` (`Cargo.lock` `v3`/`v4`), `npm` (`package-lock.json` `v2`/`v3`), `uv` (`uv.lock`),
+//! `cargo` (`Cargo.lock` `v3`/`v4`), `npm` (`package-lock.json` `v2`/`v3`), `uv` (`uv.lock` `v1`),
 //! and a fail-closed whole-file `BLAKE3` `generic` fallback.
+
+pub mod cargo_lock;
+pub mod generic;
+pub mod npm;
+pub mod pnpm;
+pub mod uv;
+pub mod yaml_subset;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,6 +20,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::graph::LockfileKind;
+
+pub use cargo_lock::CargoLockfileAnalyzer;
+pub use generic::GenericLockfileAnalyzer;
+pub use npm::NpmLockfileAnalyzer;
+pub use pnpm::PnpmLockfileAnalyzer;
+pub use uv::UvLockfileAnalyzer;
+pub use yaml_subset::{MAX_YAML_DEPTH, MAX_YAML_NODES, YamlDocument, YamlValue};
 
 /// Domain separation prefix mixed into per-importer lockfile dependency digests.
 pub const LOCKFILE_IMPORTER_DOMAIN: &[u8] = b"dvalin:forge:lockfile:importer:v1\0";
@@ -143,23 +157,6 @@ pub trait LockfileAnalyzer: Send + Sync {
     ) -> std::result::Result<LockfileDigestMap, LockfileError>;
 }
 
-/// Whole-file `BLAKE3` analyzer used for [`LockfileKind::Generic`].
-#[derive(Copy, Clone, Debug, Default)]
-pub struct GenericLockfileAnalyzer;
-
-impl LockfileAnalyzer for GenericLockfileAnalyzer {
-    fn kind(&self) -> LockfileKind {
-        LockfileKind::Generic
-    }
-
-    fn analyze_importers(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<LockfileDigestMap, LockfileError> {
-        Ok(LockfileDigestMap::whole_file(BlobId::hash_bytes(bytes)))
-    }
-}
-
 /// Registry mapping [`LockfileKind`] values to concrete [`LockfileAnalyzer`] instances.
 #[derive(Clone)]
 pub struct LockfileRegistry {
@@ -187,6 +184,10 @@ impl LockfileRegistry {
         let mut registry = Self {
             analyzers: BTreeMap::new(),
         };
+        registry.register(Arc::new(PnpmLockfileAnalyzer));
+        registry.register(Arc::new(CargoLockfileAnalyzer));
+        registry.register(Arc::new(NpmLockfileAnalyzer));
+        registry.register(Arc::new(UvLockfileAnalyzer));
         registry.register(Arc::new(GenericLockfileAnalyzer));
         registry
     }
@@ -228,4 +229,225 @@ impl LockfileRegistry {
         })?;
         analyzer.analyze_importers(bytes)
     }
+}
+
+/// Computes the raw `BLAKE3` digest of `bytes`.
+#[must_use]
+pub fn digest_bytes(bytes: &[u8]) -> BlobId {
+    BlobId::hash_bytes(bytes)
+}
+
+/// Computes a deterministic domain-separated `BLAKE3` digest for a resolved importer dependency
+/// closure payload using [`LOCKFILE_IMPORTER_DOMAIN`].
+#[must_use]
+pub fn compute_importer_digest(kind: LockfileKind, importer: &str, payload: &[u8]) -> BlobId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LOCKFILE_IMPORTER_DOMAIN);
+    let kind_str = kind.to_string();
+    update_len_prefixed(&mut hasher, kind_str.as_bytes());
+    update_len_prefixed(&mut hasher, importer.as_bytes());
+    update_len_prefixed(&mut hasher, payload);
+    BlobId::from_bytes(*hasher.finalize().as_bytes())
+}
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+#[derive(Default)]
+pub(crate) struct CanonicalEncoder {
+    buf: Vec<u8>,
+}
+
+impl CanonicalEncoder {
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub(crate) fn push_tag(&mut self, tag: u8) {
+        self.buf.push(tag);
+    }
+
+    pub(crate) fn push_bool(&mut self, val: bool) {
+        self.buf.push(u8::from(val));
+    }
+
+    pub(crate) fn push_u64(&mut self, val: u64) {
+        self.buf.extend_from_slice(&val.to_be_bytes());
+    }
+
+    pub(crate) fn push_usize(&mut self, val: usize) {
+        let count = u64::try_from(val).unwrap_or(u64::MAX);
+        self.push_u64(count);
+    }
+
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
+        self.push_usize(bytes.len());
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    pub(crate) fn push_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.push_tag(0x00),
+            Some(inner) => {
+                self.push_tag(0x01);
+                self.push_str(inner);
+            }
+        }
+    }
+
+    pub(crate) fn push_yaml_value(&mut self, val: &YamlValue) {
+        match val {
+            YamlValue::Null => self.push_tag(0x00),
+            YamlValue::Bool(b) => {
+                self.push_tag(0x01);
+                self.push_bool(*b);
+            }
+            YamlValue::Int(i) => {
+                self.push_tag(0x02);
+                self.buf.extend_from_slice(&i.to_be_bytes());
+            }
+            YamlValue::String(s) => {
+                self.push_tag(0x03);
+                self.push_str(s);
+            }
+            YamlValue::Seq(items) => {
+                self.push_tag(0x04);
+                self.push_usize(items.len());
+                for item in items {
+                    self.push_yaml_value(item);
+                }
+            }
+            YamlValue::Map(map) => {
+                self.push_tag(0x05);
+                self.push_usize(map.len());
+                for (k, v) in map {
+                    self.push_str(k);
+                    self.push_yaml_value(v);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_json_value(&mut self, val: &serde_json::Value) {
+        match val {
+            serde_json::Value::Null => self.push_tag(0x00),
+            serde_json::Value::Bool(b) => {
+                self.push_tag(0x01);
+                self.push_bool(*b);
+            }
+            serde_json::Value::Number(n) => {
+                self.push_tag(0x02);
+                self.push_str(&n.to_string());
+            }
+            serde_json::Value::String(s) => {
+                self.push_tag(0x03);
+                self.push_str(s);
+            }
+            serde_json::Value::Array(arr) => {
+                self.push_tag(0x04);
+                self.push_usize(arr.len());
+                for item in arr {
+                    self.push_json_value(item);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                self.push_tag(0x05);
+                let sorted: BTreeMap<&str, &serde_json::Value> =
+                    obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                self.push_usize(sorted.len());
+                for (k, v) in sorted {
+                    self.push_str(k);
+                    self.push_json_value(v);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_toml_value(&mut self, val: &toml::Value) {
+        match val {
+            toml::Value::String(s) => {
+                self.push_tag(0x01);
+                self.push_str(s);
+            }
+            toml::Value::Integer(i) => {
+                self.push_tag(0x02);
+                self.buf.extend_from_slice(&i.to_be_bytes());
+            }
+            toml::Value::Float(f) => {
+                self.push_tag(0x03);
+                self.buf.extend_from_slice(&f.to_bits().to_be_bytes());
+            }
+            toml::Value::Boolean(b) => {
+                self.push_tag(0x04);
+                self.push_bool(*b);
+            }
+            toml::Value::Datetime(dt) => {
+                self.push_tag(0x05);
+                self.push_str(&dt.to_string());
+            }
+            toml::Value::Array(arr) => {
+                self.push_tag(0x06);
+                self.push_usize(arr.len());
+                for item in arr {
+                    self.push_toml_value(item);
+                }
+            }
+            toml::Value::Table(tbl) => {
+                self.push_tag(0x07);
+                self.push_usize(tbl.len());
+                for (k, v) in tbl {
+                    self.push_str(k);
+                    self.push_toml_value(v);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn normalize_importer_path(
+    kind: LockfileKind,
+    raw: &str,
+) -> std::result::Result<String, LockfileError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || trimmed == "./"
+    {
+        return Err(LockfileError::Parse {
+            kind,
+            reason: format!("invalid importer path `{raw}`"),
+        });
+    }
+    if trimmed == "." {
+        return Ok(".".to_owned());
+    }
+    let normalized = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let normalized = normalized.trim_end_matches('/');
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains("//")
+        || normalized.contains('\\')
+        || normalized.split('/').any(|seg| seg == "..")
+    {
+        return Err(LockfileError::Parse {
+            kind,
+            reason: format!("invalid importer path `{raw}`"),
+        });
+    }
+    Ok(normalized.to_owned())
 }

@@ -5,13 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use dvalin_core::{
-    ACTION_DOMAIN_PREFIX, BlobId, CanonicalPath, DvalinError, EntryKind, LeafEntry, LeafKind,
-    MerkleTreeSnapshot, PathDelta, Tree, TreeEntry, TreeId, TreeLookup, build_merkle_tree,
+    ACTION_DOMAIN_PREFIX, BlobId, BlobLookup, CanonicalPath, DvalinError, EntryKind, LeafEntry,
+    LeafKind, MerkleTreeSnapshot, PathDelta, Tree, TreeEntry, TreeId, TreeLookup,
+    build_merkle_tree,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ForgeError, Result};
-use crate::graph::{DEFAULT_CONFIG_PATH, TargetGraph, TargetSpec, TargetTier, normalize_repo_path};
+use crate::graph::{
+    DEFAULT_CONFIG_PATH, LockfileSpec, TargetGraph, TargetSpec, TargetTier, normalize_repo_path,
+};
+use crate::lockfile::{LOCKFILE_IMPORTER_DOMAIN, LockfileDigestMap, LockfileRegistry};
 
 const TARGET_INPUT_SUBDOMAIN: &[u8] = b"target-input:v1\0";
 
@@ -248,6 +252,112 @@ impl<'a> AffectedPruner<'a> {
         self.prune_trees(base.map(|snap| &snap.root), &head.root, base_store, head)
     }
 
+    /// Computes a lockfile-aware [`PrunePlan`] by diffing two Merkle tree roots with access to
+    /// base and head file blobs via [`BlobLookup`].
+    ///
+    /// When a declared `[forge.lockfiles]` file changes, per-importer dependency digests are
+    /// compared via [`LockfileRegistry`]; only bound targets whose importer digest changed (or where
+    /// analysis failed closed) are marked directly affected before propagating dependents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Core`] if any differing [`TreeId`] is absent from `base_trees` or
+    /// `head_trees`, or if tree nodes are malformed.
+    pub fn prune_trees_with_blobs(
+        &self,
+        base_root: Option<&TreeId>,
+        head_root: &TreeId,
+        base_trees: &dyn TreeLookup,
+        head_trees: &dyn TreeLookup,
+        base_blobs: &dyn BlobLookup,
+        head_blobs: &dyn BlobLookup,
+    ) -> Result<PrunePlan> {
+        let start = Instant::now();
+        if base_root == Some(head_root) {
+            return Ok(PrunePlan {
+                direct_targets: Vec::new(),
+                affected_targets: Vec::new(),
+                changed_paths: Vec::new(),
+                config_changed: false,
+                elapsed_micros: elapsed_micros_since(start),
+                subtrees_skipped: 1,
+            });
+        }
+
+        let mut walker = MerklePruneWalker::new(base_trees, head_trees);
+        walker.walk(base_root.copied(), Some(*head_root), None)?;
+        walker.changed_paths.sort();
+        walker.changed_paths.dedup();
+
+        let config_changed = self
+            .config_path
+            .as_ref()
+            .is_some_and(|cfg| walker.changed_paths.binary_search(cfg).is_ok());
+        if config_changed {
+            return Ok(self.prune_all(walker.changed_paths, walker.subtrees_skipped));
+        }
+
+        let n = self.graph.len();
+        let mut direct_flags = vec![false; n];
+        let mut glob_matches = Vec::new();
+        let registry = LockfileRegistry::new();
+
+        for path in &walker.changed_paths {
+            self.graph
+                .match_path_into(path, &mut glob_matches, &mut direct_flags);
+            if let Some(lockfile) = self.graph.lockfile_by_path(path) {
+                self.apply_lockfile_change_flags(
+                    lockfile,
+                    base_root,
+                    head_root,
+                    base_trees,
+                    head_trees,
+                    base_blobs,
+                    head_blobs,
+                    &registry,
+                    &mut direct_flags,
+                )?;
+            }
+        }
+
+        let mut affected_flags = direct_flags.clone();
+        self.graph.propagate_dependents(&mut affected_flags);
+
+        Ok(build_prune_plan(
+            self.graph,
+            walker.changed_paths,
+            &direct_flags,
+            &affected_flags,
+            false,
+            walker.subtrees_skipped,
+            start,
+        ))
+    }
+
+    /// Computes a lockfile-aware [`PrunePlan`] between an optional `base` [`MerkleTreeSnapshot`]
+    /// and `head` [`MerkleTreeSnapshot`] with access to base and head file blobs.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ForgeError`] if either snapshot contains missing or malformed tree nodes.
+    pub fn prune_snapshots_with_blobs(
+        &self,
+        base: Option<&MerkleTreeSnapshot>,
+        head: &MerkleTreeSnapshot,
+        base_blobs: &dyn BlobLookup,
+        head_blobs: &dyn BlobLookup,
+    ) -> Result<PrunePlan> {
+        let base_store: &dyn TreeLookup = base.unwrap_or(head);
+        self.prune_trees_with_blobs(
+            base.map(|snap| &snap.root),
+            &head.root,
+            base_store,
+            head,
+            base_blobs,
+            head_blobs,
+        )
+    }
+
     /// Marks every target in the graph affected in deterministic topological order.
     #[must_use]
     pub fn prune_all(
@@ -266,27 +376,23 @@ impl<'a> AffectedPruner<'a> {
         for path in &sorted_paths {
             self.graph
                 .match_path_into(path, &mut glob_matches, &mut direct_flags);
+            if let Some(lockfile) = self.graph.lockfile_by_path(path) {
+                for &target_idx in self.graph.targets_for_lockfile(&lockfile.alias) {
+                    direct_flags[target_idx] = true;
+                }
+            }
         }
 
-        let targets = self.graph.targets();
-        let direct_targets = self
-            .graph
-            .topo_indices()
-            .iter()
-            .copied()
-            .filter(|&idx| direct_flags[idx])
-            .map(|idx| targets[idx].name.clone())
-            .collect();
-        let affected_targets = self.graph.topo_order().into_iter().cloned().collect();
-
-        PrunePlan {
-            direct_targets,
-            affected_targets,
-            changed_paths: sorted_paths,
-            config_changed: true,
-            elapsed_micros: elapsed_micros_since(start),
+        let affected_flags = vec![true; n];
+        build_prune_plan(
+            self.graph,
+            sorted_paths,
+            &direct_flags,
+            &affected_flags,
+            true,
             subtrees_skipped,
-        }
+            start,
+        )
     }
 
     /// Filters `leaves` to those matching `target_name`'s `sources` globs, sorted canonically by
@@ -406,7 +512,7 @@ impl<'a> AffectedPruner<'a> {
     ///
     /// # Errors
     ///
-    /// Propagates [`ForgeError::Core`] if tree traversal or subtree construction fails.
+    /// Propagates [`ForgeError`] if tree traversal or subtree construction fails.
     pub fn all_target_input_digests_from_tree(
         &self,
         root: &TreeId,
@@ -417,12 +523,148 @@ impl<'a> AffectedPruner<'a> {
         self.compute_selected_digests(&leaves, &needed)
     }
 
-    fn compute_selected_digests(
+    /// Resolves per-target lockfile importer digests from `root` using `trees` and `blobs`.
+    ///
+    /// Targets without a `[targets.<name>.lockfile]` binding map to `None`. When a declared
+    /// lockfile is present in `root` as a blob but cannot be parsed, is absent from `blobs`, or
+    /// omits the bound importer, this method fails closed by returning the lockfile's whole-file
+    /// [`BlobId`] so bound targets never receive false cache hits while unrelated targets remain
+    /// unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ForgeError::Core`] if traversing `trees` encounters missing or malformed tree
+    /// nodes.
+    pub fn resolve_lockfile_digests_from_tree(
+        &self,
+        root: &TreeId,
+        trees: &dyn TreeLookup,
+        blobs: &dyn BlobLookup,
+    ) -> Result<BTreeMap<String, Option<BlobId>>> {
+        enum ResolvedLockfileState {
+            Missing,
+            WholeFileFallback(BlobId),
+            Parsed {
+                blob_id: BlobId,
+                map: LockfileDigestMap,
+            },
+        }
+
+        let mut out = BTreeMap::new();
+        if self.graph.lockfiles().is_empty() {
+            for spec in self.graph.targets() {
+                out.insert(spec.name.clone(), None);
+            }
+            return Ok(out);
+        }
+
+        let registry = LockfileRegistry::new();
+        let mut resolved_by_alias = BTreeMap::new();
+        for (alias, spec) in self.graph.lockfiles() {
+            let state = match lookup_blob_in_tree(trees, root, &spec.path)? {
+                None => ResolvedLockfileState::Missing,
+                Some(blob_id) => match blobs.get_blob(&blob_id) {
+                    None => ResolvedLockfileState::WholeFileFallback(blob_id),
+                    Some(bytes) => {
+                        match registry.analyze(spec.kind, bytes, spec.max_bytes, spec.path.as_str())
+                        {
+                            Ok(map) => ResolvedLockfileState::Parsed { blob_id, map },
+                            Err(_) => ResolvedLockfileState::WholeFileFallback(blob_id),
+                        }
+                    }
+                },
+            };
+            resolved_by_alias.insert(alias.as_str(), (spec.kind, state));
+        }
+
+        for spec in self.graph.targets() {
+            let digest = match &spec.lockfile {
+                None => None,
+                Some(binding) => match resolved_by_alias.get(binding.name.as_str()) {
+                    Some((_, ResolvedLockfileState::Missing)) | None => None,
+                    Some((_, ResolvedLockfileState::WholeFileFallback(blob_id))) => Some(*blob_id),
+                    Some((kind, ResolvedLockfileState::Parsed { blob_id, map })) => {
+                        Some(map.digest_for(*kind, &binding.importer).unwrap_or(*blob_id))
+                    }
+                },
+            };
+            out.insert(spec.name.clone(), digest);
+        }
+
+        Ok(out)
+    }
+
+    /// Computes deterministic transitive input Merkle digests for every target in the graph from
+    /// `root`, mixing resolved per-importer lockfile digests from `blobs`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ForgeError`] if tree traversal or subtree construction fails.
+    pub fn all_target_input_digests_with_blobs(
+        &self,
+        root: &TreeId,
+        trees: &dyn TreeLookup,
+        blobs: &dyn BlobLookup,
+    ) -> Result<BTreeMap<String, blake3::Hash>> {
+        let leaves = collect_leaves_from_tree(*root, trees)?;
+        let lockfile_digests = self.resolve_lockfile_digests_from_tree(root, trees, blobs)?;
+        let needed = vec![true; self.graph.len()];
+        self.compute_selected_digests_with_lockfiles(&leaves, &needed, &lockfile_digests)
+    }
+
+    /// Computes the deterministic transitive input Merkle digest (`blake3::Hash`) for `target_name`
+    /// from `root` and `trees`, mixing resolved per-importer lockfile digests from `blobs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::UnknownTarget`] if `target_name` is absent or [`ForgeError::Core`] if
+    /// any tree node is missing or malformed.
+    pub fn target_input_digest_with_blobs(
+        &self,
+        target_name: &str,
+        root: &TreeId,
+        trees: &dyn TreeLookup,
+        blobs: &dyn BlobLookup,
+    ) -> Result<blake3::Hash> {
+        let root_idx = self
+            .graph
+            .target_index(target_name)
+            .ok_or_else(|| ForgeError::UnknownTarget(target_name.to_owned()))?;
+
+        let mut needed = vec![false; self.graph.len()];
+        mark_transitive_deps(self.graph, root_idx, &mut needed);
+
+        let leaves = collect_leaves_from_tree(*root, trees)?;
+        let lockfile_digests = self.resolve_lockfile_digests_from_tree(root, trees, blobs)?;
+        let digests =
+            self.compute_selected_digests_with_lockfiles(&leaves, &needed, &lockfile_digests)?;
+        digests
+            .get(target_name)
+            .copied()
+            .ok_or_else(|| ForgeError::UnknownTarget(target_name.to_owned()))
+    }
+
+    /// Computes deterministic input digests for the targets flagged in `needed` using `leaves` and
+    /// pre-resolved `lockfile_digests`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::MerklePrune`] if `needed.len() != self.graph().len()` or leaf entries
+    /// conflict, or [`ForgeError::Core`] if subtree construction fails.
+    pub fn compute_selected_digests_with_lockfiles(
         &self,
         leaves: &BTreeMap<CanonicalPath, LeafEntry>,
         needed: &[bool],
+        lockfile_digests: &BTreeMap<String, Option<BlobId>>,
     ) -> Result<BTreeMap<String, blake3::Hash>> {
         let n = self.graph.len();
+        if needed.len() != n {
+            return Err(ForgeError::MerklePrune(format!(
+                "target mask length mismatch: expected {n}, got {}",
+                needed.len()
+            )));
+        }
+
         let mut buckets: Vec<Vec<&LeafEntry>> = vec![Vec::new(); n];
         let mut glob_matches = Vec::new();
         let mut matched_targets = Vec::new();
@@ -444,10 +686,85 @@ impl<'a> AffectedPruner<'a> {
                 continue;
             }
             let spec = &targets[target_idx];
-            let digest = compute_target_digest_refs(spec, &buckets[target_idx], &out)?;
+            let importer_digest = lockfile_digests.get(&spec.name).copied().flatten();
+            let digest =
+                compute_target_digest_refs(spec, &buckets[target_idx], &out, importer_digest)?;
             out.insert(spec.name.clone(), digest);
         }
         Ok(out)
+    }
+
+    fn compute_selected_digests(
+        &self,
+        leaves: &BTreeMap<CanonicalPath, LeafEntry>,
+        needed: &[bool],
+    ) -> Result<BTreeMap<String, blake3::Hash>> {
+        self.compute_selected_digests_with_lockfiles(leaves, needed, &BTreeMap::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_lockfile_change_flags(
+        &self,
+        lockfile: &LockfileSpec,
+        base_root: Option<&TreeId>,
+        head_root: &TreeId,
+        base_trees: &dyn TreeLookup,
+        head_trees: &dyn TreeLookup,
+        base_blobs: &dyn BlobLookup,
+        head_blobs: &dyn BlobLookup,
+        registry: &LockfileRegistry,
+        direct_flags: &mut [bool],
+    ) -> Result<()> {
+        let bound_targets = self.graph.targets_for_lockfile(&lockfile.alias);
+        if bound_targets.is_empty() {
+            return Ok(());
+        }
+
+        let mark_all_bound = |flags: &mut [bool]| {
+            for &target_idx in bound_targets {
+                flags[target_idx] = true;
+            }
+        };
+
+        let Some(head_map) =
+            analyze_lockfile_at_tree(head_root, lockfile, head_trees, head_blobs, registry)?
+                .and_then(std::result::Result::ok)
+        else {
+            mark_all_bound(direct_flags);
+            return Ok(());
+        };
+
+        let Some(b_root) = base_root else {
+            mark_all_bound(direct_flags);
+            return Ok(());
+        };
+
+        let Some(base_map) =
+            analyze_lockfile_at_tree(b_root, lockfile, base_trees, base_blobs, registry)?
+                .and_then(std::result::Result::ok)
+        else {
+            mark_all_bound(direct_flags);
+            return Ok(());
+        };
+
+        let targets = self.graph.targets();
+        for &target_idx in bound_targets {
+            let Some(binding) = targets[target_idx].lockfile.as_ref() else {
+                direct_flags[target_idx] = true;
+                continue;
+            };
+            let unchanged = matches!(
+                (
+                    base_map.digest_for(lockfile.kind, &binding.importer),
+                    head_map.digest_for(lockfile.kind, &binding.importer),
+                ),
+                (Ok(base_digest), Ok(head_digest)) if base_digest == head_digest
+            );
+            if !unchanged {
+                direct_flags[target_idx] = true;
+            }
+        }
+        Ok(())
     }
 
     fn plan_from_sorted_paths(
@@ -467,6 +784,11 @@ impl<'a> AffectedPruner<'a> {
         for path in &changed_paths {
             self.graph
                 .match_path_into(path, &mut glob_matches, &mut direct_flags);
+            if let Some(lockfile) = self.graph.lockfile_by_path(path) {
+                for &target_idx in self.graph.targets_for_lockfile(&lockfile.alias) {
+                    direct_flags[target_idx] = true;
+                }
+            }
         }
 
         let affected_flags = if config_changed {
@@ -477,30 +799,15 @@ impl<'a> AffectedPruner<'a> {
             flags
         };
 
-        let targets = self.graph.targets();
-        let topo = self.graph.topo_indices();
-        let direct_targets = topo
-            .iter()
-            .copied()
-            .filter(|&idx| direct_flags[idx])
-            .map(|idx| targets[idx].name.clone())
-            .collect();
-
-        let affected_targets = topo
-            .iter()
-            .copied()
-            .filter(|&idx| affected_flags[idx])
-            .map(|idx| targets[idx].clone())
-            .collect();
-
-        PrunePlan {
-            direct_targets,
-            affected_targets,
+        build_prune_plan(
+            self.graph,
             changed_paths,
+            &direct_flags,
+            &affected_flags,
             config_changed,
-            elapsed_micros: elapsed_micros_since(start),
             subtrees_skipped,
-        }
+            start,
+        )
     }
 }
 
@@ -517,7 +824,26 @@ pub fn compute_target_digest(
     dep_digests: &BTreeMap<String, blake3::Hash>,
 ) -> Result<blake3::Hash> {
     let refs: Vec<&LeafEntry> = matched_leaves.iter().collect();
-    compute_target_digest_refs(target, &refs, dep_digests)
+    compute_target_digest_refs(target, &refs, dep_digests, None)
+}
+
+/// Computes a deterministic domain-separated BLAKE3 input digest for `target` including an
+/// optional resolved per-importer lockfile dependency digest.
+///
+/// When `importer_dep_digest` is `None`, the digest matches [`compute_target_digest`] byte-for-byte.
+///
+/// # Errors
+///
+/// Returns [`ForgeError::MerklePrune`] if `matched_leaves` contains conflicting entries at the same
+/// path or [`ForgeError::Core`] if the matched leaf subtree violates canonical tree invariants.
+pub fn compute_target_digest_with_lockfile(
+    target: &TargetSpec,
+    matched_leaves: &[LeafEntry],
+    dep_digests: &BTreeMap<String, blake3::Hash>,
+    importer_dep_digest: Option<BlobId>,
+) -> Result<blake3::Hash> {
+    let refs: Vec<&LeafEntry> = matched_leaves.iter().collect();
+    compute_target_digest_refs(target, &refs, dep_digests, importer_dep_digest)
 }
 
 /// Converts a 32-byte `blake3::Hash` target input digest into a `dvalin-core` [`BlobId`].
@@ -530,6 +856,7 @@ fn compute_target_digest_refs(
     target: &TargetSpec,
     matched_leaves: &[&LeafEntry],
     dep_digests: &BTreeMap<String, blake3::Hash>,
+    importer_dep_digest: Option<BlobId>,
 ) -> Result<blake3::Hash> {
     let mut unique_leaves: BTreeMap<&CanonicalPath, &LeafEntry> = BTreeMap::new();
     for &leaf in matched_leaves {
@@ -598,7 +925,103 @@ fn compute_target_digest_refs(
         }
     }
 
+    if let Some(lock_digest) = importer_dep_digest {
+        hasher.update(LOCKFILE_IMPORTER_DOMAIN);
+        hasher.update(lock_digest.as_bytes());
+    }
+
     Ok(hasher.finalize())
+}
+
+fn build_prune_plan(
+    graph: &TargetGraph,
+    changed_paths: Vec<CanonicalPath>,
+    direct_flags: &[bool],
+    affected_flags: &[bool],
+    config_changed: bool,
+    subtrees_skipped: usize,
+    start: Instant,
+) -> PrunePlan {
+    let targets = graph.targets();
+    let topo = graph.topo_indices();
+    let direct_targets = topo
+        .iter()
+        .copied()
+        .filter(|&idx| direct_flags[idx])
+        .map(|idx| targets[idx].name.clone())
+        .collect();
+
+    let affected_targets = topo
+        .iter()
+        .copied()
+        .filter(|&idx| affected_flags[idx])
+        .map(|idx| targets[idx].clone())
+        .collect();
+
+    PrunePlan {
+        direct_targets,
+        affected_targets,
+        changed_paths,
+        config_changed,
+        elapsed_micros: elapsed_micros_since(start),
+        subtrees_skipped,
+    }
+}
+
+fn analyze_lockfile_at_tree(
+    root: &TreeId,
+    lockfile: &LockfileSpec,
+    trees: &dyn TreeLookup,
+    blobs: &dyn BlobLookup,
+    registry: &LockfileRegistry,
+) -> Result<Option<std::result::Result<LockfileDigestMap, crate::lockfile::LockfileError>>> {
+    let Some(blob_id) = lookup_blob_in_tree(trees, root, &lockfile.path)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = blobs.get_blob(&blob_id) else {
+        return Ok(None);
+    };
+    Ok(Some(registry.analyze(
+        lockfile.kind,
+        bytes,
+        lockfile.max_bytes,
+        lockfile.path.as_str(),
+    )))
+}
+
+fn lookup_blob_in_tree(
+    trees: &dyn TreeLookup,
+    root: &TreeId,
+    path: &CanonicalPath,
+) -> Result<Option<BlobId>> {
+    let segments: Vec<&str> = path.as_str().split('/').collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+
+    let mut curr_id = *root;
+    for &seg in &segments[..segments.len() - 1] {
+        let tree = fetch_tree(trees, &curr_id)?;
+        let Some(entry) = tree.entries().find(|entry| entry.name == seg) else {
+            return Ok(None);
+        };
+        match entry.kind {
+            EntryKind::Tree { id } => curr_id = id,
+            EntryKind::Blob { .. } | EntryKind::Symlink { .. } => return Ok(None),
+        }
+    }
+
+    let leaf_tree = fetch_tree(trees, &curr_id)?;
+    let Some(entry) = leaf_tree
+        .entries()
+        .find(|entry| entry.name == segments[segments.len() - 1])
+    else {
+        return Ok(None);
+    };
+    match entry.kind {
+        EntryKind::Blob { id, .. } => Ok(Some(id)),
+        EntryKind::Tree { .. } | EntryKind::Symlink { .. } => Ok(None),
+    }
 }
 
 fn push_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {

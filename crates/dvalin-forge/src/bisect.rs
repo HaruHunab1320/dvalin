@@ -191,6 +191,42 @@ impl CasObjectLookup {
         Ok(())
     }
 
+    /// Asynchronously preloads all declared lockfile blobs in `graph.lockfiles()` present under
+    /// `root` from `cas` into `self.blobs`.
+    ///
+    /// Skips preloading blobs whose declared size exceeds the lockfile's `max_bytes` ceiling so
+    /// oversized payloads cannot cause unbounded memory allocation; downstream lockfile analysis
+    /// treats absent oversized blobs identically to fail-closed validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BisectError::TreeCycle`] or [`BisectError::Core`] if reading Merkle trees or
+    /// lockfile blobs from `cas` fails.
+    pub async fn preload_lockfiles(
+        &mut self,
+        cas: &dyn CasStore,
+        graph: &TargetGraph,
+        root: TreeId,
+    ) -> Result<(), BisectError> {
+        if graph.lockfiles().is_empty() {
+            return Ok(());
+        }
+        self.preload_trees(cas, root).await?;
+
+        let mut blob_ids = Vec::new();
+        for lockfile in graph.lockfiles().values() {
+            if let Some((blob_id, size)) = find_blob_in_trees(&self.trees, root, &lockfile.path)
+                && usize::try_from(size).is_ok_and(|sz| sz <= lockfile.max_bytes)
+            {
+                blob_ids.push(blob_id);
+            }
+        }
+        for blob_id in blob_ids {
+            let _ = self.load_blob(cas, blob_id).await?;
+        }
+        Ok(())
+    }
+
     /// Asynchronously loads `root` from `cas` and projects a complete [`MerkleTreeSnapshot`].
     ///
     /// # Errors
@@ -1035,40 +1071,7 @@ pub(crate) async fn load_target_graph_from_tree(
     };
     lookup.preload_trees(cas, root).await?;
 
-    let segments: Vec<&str> = effective_path.as_str().split('/').collect();
-    if segments.is_empty() {
-        return Ok(None);
-    }
-
-    let mut curr_id = root;
-    for &seg in &segments[..segments.len() - 1] {
-        let Some(tree) = lookup.get_tree(&curr_id) else {
-            return Ok(None);
-        };
-        let next = tree
-            .entries()
-            .find(|entry| entry.name == seg)
-            .and_then(|entry| match entry.kind {
-                EntryKind::Tree { id } => Some(id),
-                EntryKind::Blob { .. } | EntryKind::Symlink { .. } => None,
-            });
-        let Some(next_id) = next else {
-            return Ok(None);
-        };
-        curr_id = next_id;
-    }
-
-    let Some(leaf_tree) = lookup.get_tree(&curr_id) else {
-        return Ok(None);
-    };
-    let blob_id = leaf_tree
-        .entries()
-        .find(|entry| entry.name == segments[segments.len() - 1])
-        .and_then(|entry| match entry.kind {
-            EntryKind::Blob { id, .. } => Some(id),
-            EntryKind::Tree { .. } | EntryKind::Symlink { .. } => None,
-        });
-    let Some(blob_id) = blob_id else {
+    let Some((blob_id, _)) = find_blob_in_trees(&lookup.trees, root, &effective_path) else {
         return Ok(None);
     };
 
@@ -1080,6 +1083,39 @@ pub(crate) async fn load_target_graph_from_tree(
     })?;
     let graph = TargetGraph::from_toml_str(toml_text)?;
     Ok(Some(graph))
+}
+
+fn find_blob_in_trees(
+    trees: &BTreeMap<TreeId, Tree>,
+    root: TreeId,
+    path: &CanonicalPath,
+) -> Option<(BlobId, u64)> {
+    let segments: Vec<&str> = path.as_str().split('/').collect();
+    if segments.is_empty() {
+        return None;
+    }
+
+    let mut curr_id = root;
+    for &seg in &segments[..segments.len() - 1] {
+        let tree = trees.get(&curr_id)?;
+        let next_id =
+            tree.entries()
+                .find(|entry| entry.name == seg)
+                .and_then(|entry| match entry.kind {
+                    EntryKind::Tree { id } => Some(id),
+                    EntryKind::Blob { .. } | EntryKind::Symlink { .. } => None,
+                })?;
+        curr_id = next_id;
+    }
+
+    let leaf_tree = trees.get(&curr_id)?;
+    leaf_tree
+        .entries()
+        .find(|entry| entry.name == segments[segments.len() - 1])
+        .and_then(|entry| match entry.kind {
+            EntryKind::Blob { id, size } => Some((id, size)),
+            EntryKind::Tree { .. } | EntryKind::Symlink { .. } => None,
+        })
 }
 
 pub(crate) async fn resolve_graph_and_prune(
@@ -1096,20 +1132,53 @@ pub(crate) async fn resolve_graph_and_prune(
     lookup.preload_trees(cas, *head_tree).await?;
 
     let effective_cfg_path = config_path.or_else(|| fallback_graph.config_path());
-    let plan = make_pruner(fallback_graph.as_ref(), effective_cfg_path)
-        .prune_trees(base_tree, head_tree, lookup, lookup)?;
+    let plan = prune_trees_for_graph(
+        cas,
+        lookup,
+        base_tree,
+        head_tree,
+        fallback_graph,
+        effective_cfg_path,
+    )
+    .await?;
 
     if plan.config_changed
         && let Some(reloaded) =
             load_target_graph_from_tree(cas, lookup, *head_tree, effective_cfg_path).await?
     {
         let reloaded_arc = Arc::new(reloaded);
-        let reloaded_plan = make_pruner(reloaded_arc.as_ref(), effective_cfg_path)
-            .prune_trees(base_tree, head_tree, lookup, lookup)?;
+        let reloaded_plan = prune_trees_for_graph(
+            cas,
+            lookup,
+            base_tree,
+            head_tree,
+            &reloaded_arc,
+            effective_cfg_path,
+        )
+        .await?;
         return Ok((reloaded_arc, reloaded_plan));
     }
 
     Ok((Arc::clone(fallback_graph), plan))
+}
+
+async fn prune_trees_for_graph(
+    cas: &dyn CasStore,
+    lookup: &mut CasObjectLookup,
+    base_tree: Option<&TreeId>,
+    head_tree: &TreeId,
+    graph: &TargetGraph,
+    config_path: Option<&CanonicalPath>,
+) -> Result<PrunePlan, BisectError> {
+    let pruner = make_pruner(graph, config_path);
+    if graph.lockfiles().is_empty() {
+        return Ok(pruner.prune_trees(base_tree, head_tree, lookup, lookup)?);
+    }
+    if let Some(base) = base_tree {
+        lookup.preload_lockfiles(cas, graph, *base).await?;
+    }
+    lookup.preload_lockfiles(cas, graph, *head_tree).await?;
+    Ok(pruner.prune_trees_with_blobs(base_tree, head_tree, lookup, lookup, lookup, lookup)?)
 }
 
 async fn probe_bisect_commit(
@@ -1196,6 +1265,11 @@ pub(crate) fn compute_tree_action_keys(
 ) -> Result<BTreeMap<String, ActionKey>, BisectError> {
     let pruner = make_pruner(graph, config_path);
     let digests = pruner.all_target_input_digests_from_tree(&tree_id, lookup)?;
+    let lockfile_digests = if graph.lockfiles().is_empty() {
+        BTreeMap::new()
+    } else {
+        pruner.resolve_lockfile_digests_from_tree(&tree_id, lookup, lookup)?
+    };
     let pool_sandbox = &pool.config().default_sandbox;
 
     let mut keys = BTreeMap::new();
@@ -1220,6 +1294,7 @@ pub(crate) fn compute_tree_action_keys(
             .iter()
             .filter_map(|dep_name| keys.get(dep_name).map(|&key| (dep_name.clone(), key)))
             .collect();
+        let importer_dep_digest = lockfile_digests.get(&spec.name).copied().flatten();
 
         let key = ActionKeyInput::new(
             &spec.name,
@@ -1231,6 +1306,7 @@ pub(crate) fn compute_tree_action_keys(
         .with_outputs(spec.outputs.iter().map(String::as_str))
         .with_env_allowlist(allowlist)
         .with_env(env)
+        .with_importer_dep_digest(importer_dep_digest)
         .compute_key()?;
 
         keys.insert(spec.name.clone(), key);
@@ -1295,6 +1371,9 @@ pub(crate) async fn evaluate_commit_targets(
     }
 
     lookup.preload_trees(cfg.cas, tree_id).await?;
+    lookup
+        .preload_lockfiles(cfg.cas, cfg.graph, tree_id)
+        .await?;
     let action_keys = compute_tree_action_keys(
         cfg.graph,
         tree_id,

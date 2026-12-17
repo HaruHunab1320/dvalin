@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 dvalin-core = { path = "../crates/dvalin-core" }
+dvalin-forge = { path = "../crates/dvalin-forge" }
 libfuzzer-sys = "0.4.13"
 
 [[bin]]
@@ -24,4 +25,9 @@ doc = false
 [[bin]]
 name = "fuzz_merge_lines"
 path = "fuzz_targets/fuzz_merge_lines.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_lockfile_analyzers"
+path = "fuzz_targets/fuzz_lockfile_analyzers.rs"
 doc = false

@@ -1499,6 +1499,14 @@ impl WorkerDispatcher {
         }
 
         let graph = self.resolve_job_graph(&job.spec, &mut lookup).await?;
+        lookup
+            .preload_lockfiles(self.cas.as_ref(), &graph, job.spec.head_tree)
+            .await?;
+        if let Some(base_tree) = job.spec.base_tree {
+            lookup
+                .preload_lockfiles(self.cas.as_ref(), &graph, base_tree)
+                .await?;
+        }
         let effective_cfg_path = self
             .config
             .config_path
@@ -1710,9 +1718,20 @@ fn select_targets_for_job(
             .collect());
     }
 
-    let plan = make_pruner(graph, config_path)
-        .prune_trees(spec.base_tree.as_ref(), &spec.head_tree, lookup, lookup)
-        .map_err(|err| DispatcherError::Manifest(err.to_string()))?;
+    let pruner = make_pruner(graph, config_path);
+    let plan = if graph.lockfiles().is_empty() {
+        pruner.prune_trees(spec.base_tree.as_ref(), &spec.head_tree, lookup, lookup)
+    } else {
+        pruner.prune_trees_with_blobs(
+            spec.base_tree.as_ref(),
+            &spec.head_tree,
+            lookup,
+            lookup,
+            lookup,
+            lookup,
+        )
+    }
+    .map_err(|err| DispatcherError::Manifest(err.to_string()))?;
     Ok(plan.affected_targets)
 }
 
