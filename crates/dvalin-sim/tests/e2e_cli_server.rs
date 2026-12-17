@@ -16,9 +16,19 @@ use dvalin_core::{
     ActorId, CanonicalPath, CapabilityScope, CasStore, ChangesetId, DeltaKind, FileMode,
     MetadataStore, PathDelta, Permission, RefName, RepoId, WorkspaceStatus,
 };
+use dvalin_forge::action_cache::ActionCache;
+use dvalin_forge::dispatcher::{
+    CoordinatorClient, CoordinatorClientConfig, DEFAULT_OPERATOR_ENV_CEILING, DispatchSource,
+    WorkerDispatcher, WorkerDispatcherConfig,
+};
+use dvalin_forge::sandbox::SandboxConfig;
+use dvalin_forge::worker::{WarmWorkerPool, WorkerPoolConfig};
+use dvalin_git_bridge::{GitImportConfig, GitImporter};
 use dvalin_proto::v1::{
     AffectedPathsResponse, BlamePathResponse, CliExitCode, CliJsonEnvelope, CommitRequest,
-    DiffChangesetsResponse, ListTreeResponse, LogHistoryResponse, NdjsonEvent, ReadFileResponse,
+    DiffChangesetsResponse, ForgeJobRecord, ForgeJobSpec, ForgeJobStatus, ForgeJobSubmitRequest,
+    ForgeJobSubmitResponse, ForgeTrustTier, ListTreeResponse, LogHistoryResponse, NdjsonEvent,
+    ReadFileResponse,
 };
 use dvalin_server::{
     AuthVerifier, Ed25519Keypair, ServerHandle, ServerState, build_and_persist_snapshot,
@@ -26,6 +36,7 @@ use dvalin_server::{
     generate_keypair, generate_self_signed_tls, load_rustls_server_config, mint_scoped_token,
 };
 use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
+use dvalin_workspace::{LocalWorkspaceConfig, LocalWorkspaceProvider};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -40,6 +51,12 @@ struct LiveTlsServer {
 }
 
 async fn boot_live_tls_server() -> Result<LiveTlsServer, Box<dyn std::error::Error>> {
+    boot_live_tls_server_inner(false).await
+}
+
+async fn boot_live_tls_server_inner(
+    sqlite_forge_queue: bool,
+) -> Result<LiveTlsServer, Box<dyn std::error::Error>> {
     ensure_rustls_provider();
     let dir = tempfile::tempdir()?;
     let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
@@ -50,11 +67,14 @@ async fn boot_live_tls_server() -> Result<LiveTlsServer, Box<dyn std::error::Err
     );
     let issuer = generate_keypair();
     let auth = Arc::new(AuthVerifier::new().with_issuer(issuer.public_key()));
-    let state = ServerState::new(
+    let mut state = ServerState::new(
         Arc::clone(&cas) as Arc<dyn CasStore>,
         Arc::clone(&store) as Arc<dyn MetadataStore>,
         auth,
     );
+    if sqlite_forge_queue {
+        state = state.with_sqlite_forge_queue(Arc::clone(&store));
+    }
 
     let bundle = generate_self_signed_tls(&["localhost".to_owned(), "127.0.0.1".to_owned()])?;
     let ca_cert_path = dir.path().join("ca.pem");
@@ -682,6 +702,254 @@ async fn live_tls_server_and_cli_app_full_lifecycle_e2e() -> TestResult {
 
     verify_checkout_free_queries(&server_url, &bearer_a, ca_cert_str, cs1, final_head).await?;
 
+    server.handle.shutdown().await?;
+    Ok(())
+}
+
+fn run_git_cmd(repo: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn seed_git_repo_with_forge_commits(
+    git_dir: &Path,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    fs::create_dir_all(git_dir.join("src"))?;
+    run_git_cmd(git_dir, &["init", "-b", "main"])?;
+    run_git_cmd(git_dir, &["config", "user.name", "Dvalin Pilot"])?;
+    run_git_cmd(git_dir, &["config", "user.email", "pilot@example.org"])?;
+
+    fs::write(git_dir.join("README.md"), b"# Pilot Repository\n")?;
+    fs::write(
+        git_dir.join("src/lib.rs"),
+        b"pub fn pilot_v() -> u32 { 1 }\n",
+    )?;
+    fs::write(
+        git_dir.join("dvalin.toml"),
+        r#"[forge]
+default_timeout_secs = 30
+
+[targets.check-src]
+tier = "fast"
+sources = ["src/**/*.rs"]
+outputs = ["out/stamp.txt"]
+command = ["/bin/sh", "-c", "mkdir -p out && cat src/lib.rs > out/stamp.txt"]
+"#,
+    )?;
+    run_git_cmd(git_dir, &["add", "-A"])?;
+    run_git_cmd(git_dir, &["commit", "-m", "initial forge repo"])?;
+    let c1_sha = run_git_cmd(git_dir, &["rev-parse", "HEAD"])?;
+
+    fs::write(
+        git_dir.join("src/lib.rs"),
+        b"pub fn pilot_v() -> u32 { 2 }\n",
+    )?;
+    run_git_cmd(git_dir, &["add", "src/lib.rs"])?;
+    run_git_cmd(git_dir, &["commit", "-m", "update lib.rs"])?;
+    let c2_sha = run_git_cmd(git_dir, &["rev-parse", "HEAD"])?;
+
+    Ok((c1_sha, c2_sha))
+}
+
+fn build_tls_test_http(ca_cert_path: &Path) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    let pem = fs::read(ca_cert_path)?;
+    let cert = reqwest::Certificate::from_pem(&pem)?;
+    Ok(reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .add_root_certificate(cert)
+        .build()?)
+}
+
+struct PilotWorkerHarness {
+    pool: WarmWorkerPool,
+    dispatcher: WorkerDispatcher,
+    cache_dir: std::path::PathBuf,
+}
+
+fn build_pilot_worker_dispatcher(
+    base_url: &str,
+    ca_cert_path: &Path,
+    bearer: &str,
+    worker_root: &Path,
+) -> Result<PilotWorkerHarness, Box<dyn std::error::Error>> {
+    let worker_cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+        worker_root.join("worker-cas"),
+    ))?);
+    let cache_dir = worker_root.join("worker-cache");
+    let ws_dir = worker_root.join("worker-workspaces");
+    let action_cache = ActionCache::new(&cache_dir, Arc::clone(&worker_cas) as Arc<dyn CasStore>)?;
+    let ws_provider = Arc::new(LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
+        &cache_dir, &ws_dir,
+    )));
+    let ceiling: Vec<String> = DEFAULT_OPERATOR_ENV_CEILING
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let sandbox = SandboxConfig::new(std::time::Duration::from_secs(10))
+        .with_env_ceiling_allowlist(Some(ceiling));
+    let pool = WarmWorkerPool::new(
+        WorkerPoolConfig::new(1).with_default_sandbox(sandbox),
+        Arc::clone(&worker_cas) as Arc<dyn CasStore>,
+        ws_provider,
+    )?;
+    let client = CoordinatorClient::new(
+        CoordinatorClientConfig::new(base_url)
+            .with_token(Some(bearer.to_owned()))
+            .with_ca_cert_path(Some(ca_cert_path.to_path_buf())),
+    )?;
+    let dispatcher = WorkerDispatcher::new(
+        WorkerDispatcherConfig::new("pilot-worker-1")
+            .with_lease_secs(30)
+            .with_heartbeat_interval(std::time::Duration::from_millis(100)),
+        DispatchSource::Coordinator(client),
+        Arc::clone(&worker_cas) as Arc<dyn CasStore>,
+        action_cache,
+        pool.clone(),
+    )?;
+    Ok(PilotWorkerHarness {
+        pool,
+        dispatcher,
+        cache_dir,
+    })
+}
+
+async fn submit_forge_job_http(
+    http: &reqwest::Client,
+    base_url: &str,
+    bearer: &str,
+    spec: ForgeJobSpec,
+) -> Result<ForgeJobRecord, Box<dyn std::error::Error>> {
+    let payload = serde_json::to_vec(&ForgeJobSubmitRequest { spec })?;
+    let resp = http
+        .post(format!("{base_url}/v1/forge/jobs"))
+        .bearer_auth(bearer)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let bytes = resp.bytes().await?;
+    let body: ForgeJobSubmitResponse = serde_json::from_slice(&bytes)?;
+    Ok(body.job)
+}
+
+#[tokio::test]
+async fn live_git_import_dvalind_and_worker_dispatcher_e2e() -> TestResult {
+    let server = boot_live_tls_server_inner(true).await?;
+    let git_dir = tempfile::tempdir()?;
+    let (c1_sha, c2_sha) = seed_git_repo_with_forge_commits(git_dir.path())?;
+
+    let importer = GitImporter::new(
+        Arc::clone(&server.cas) as Arc<dyn CasStore>,
+        Arc::clone(&server.store) as Arc<dyn MetadataStore>,
+    );
+    let report = importer
+        .import(&GitImportConfig::new(server.repo.clone(), git_dir.path()))
+        .await?;
+    assert_eq!(report.commits_imported, 2);
+
+    let c1_cs = report
+        .changeset_for_git(&c1_sha)
+        .ok_or("missing imported c1 changeset")?;
+    let c2_cs = report
+        .changeset_for_git(&c2_sha)
+        .ok_or("missing imported c2 changeset")?;
+    let base_tree = server
+        .store
+        .get_changeset(&server.repo, &c1_cs)
+        .await?
+        .ok_or("missing c1 changeset in sqlite")?
+        .changeset
+        .tree;
+    let head_tree = server
+        .store
+        .get_changeset(&server.repo, &c2_cs)
+        .await?
+        .ok_or("missing c2 changeset in sqlite")?
+        .changeset
+        .tree;
+
+    let worker_bearer = mint_token_str(
+        &server.issuer,
+        &server.repo,
+        "agent:forge-worker",
+        BTreeSet::from([Permission::Read, Permission::Write, Permission::Worker]),
+    )?;
+    let http = build_tls_test_http(&server.ca_cert_path)?;
+    let base_url = server.handle.base_url();
+
+    let job_spec = ForgeJobSpec {
+        repo: server.repo.clone(),
+        target_ref: RefName::parse("refs/heads/main")?,
+        base_tree: Some(base_tree),
+        head_tree,
+        trust_tier: ForgeTrustTier::Pr,
+        requested_by: ActorId::parse("agent:forge-worker")?,
+        targets: Vec::new(),
+    };
+    let queued_job =
+        submit_forge_job_http(&http, &base_url, &worker_bearer, job_spec.clone()).await?;
+    assert_eq!(queued_job.status, ForgeJobStatus::Queued);
+
+    let worker_root = tempfile::tempdir()?;
+    let worker = build_pilot_worker_dispatcher(
+        &base_url,
+        &server.ca_cert_path,
+        &worker_bearer,
+        worker_root.path(),
+    )?;
+
+    let first_reports = worker.dispatcher.run_once(4).await?;
+    assert_eq!(first_reports.len(), 1);
+    assert_eq!(first_reports[0].job_id, queued_job.job_id);
+    assert_eq!(first_reports[0].status, ForgeJobStatus::Passed);
+    assert!(first_reports[0].cas_objects_synced > 0);
+    assert_eq!(first_reports[0].outcomes.len(), 1);
+    assert_eq!(first_reports[0].outcomes[0].target_name, "check-src");
+    assert_eq!(first_reports[0].outcomes[0].exit_code, 0);
+    assert!(!first_reports[0].outcomes[0].cache_hit);
+
+    let get_resp = http
+        .get(format!("{base_url}/v1/forge/jobs/{}", queued_job.job_id))
+        .bearer_auth(&worker_bearer)
+        .send()
+        .await?;
+    assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+    let get_bytes = get_resp.bytes().await?;
+    let stored_record: ForgeJobRecord = serde_json::from_slice(&get_bytes)?;
+    assert_eq!(stored_record.status, ForgeJobStatus::Passed);
+    assert_eq!(stored_record.outcomes, first_reports[0].outcomes);
+
+    // Second identical PR job must hit the PR cache tier without polluting `actions/main/`.
+    let second_job = submit_forge_job_http(&http, &base_url, &worker_bearer, job_spec).await?;
+    let second_reports = worker.dispatcher.run_once(4).await?;
+    assert_eq!(second_reports.len(), 1);
+    assert_eq!(second_reports[0].job_id, second_job.job_id);
+    assert_eq!(second_reports[0].status, ForgeJobStatus::Passed);
+    assert!(second_reports[0].outcomes[0].cache_hit);
+
+    let main_tier_dir = worker.cache_dir.join("actions/main");
+    let main_tier_empty = !main_tier_dir.exists() || fs::read_dir(&main_tier_dir)?.next().is_none();
+    assert!(
+        main_tier_empty,
+        "PullRequest job must not write entries into Main trust tier `{}`",
+        main_tier_dir.display()
+    );
+
+    worker.pool.shutdown().await?;
     server.handle.shutdown().await?;
     Ok(())
 }

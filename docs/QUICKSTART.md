@@ -192,9 +192,9 @@ Every `dvalin` subcommand supports:
 
 ---
 
-## 6. Validate a Forge CoW Worker (`dvalin-worker`)
+## 6. Validate and Run a Forge CoW Worker (`dvalin-worker`)
 
-Initialize the Forge warm CoW worker pool against your local CAS, Action Cache, and `dvalin.toml` manifest (`--once` validates initialization and prints a JSON report before exiting; omit `--once` to keep the worker running until `Ctrl+C`):
+Validate initialization of the Forge warm CoW worker pool against your local CAS, Action Cache, and `dvalin.toml` manifest (`--once --json` prints a readiness report and exits):
 
 ```sh
 dvalin-worker \
@@ -207,7 +207,35 @@ dvalin-worker \
   --once
 ```
 
-Environment variable fallbacks supported by `dvalin-worker`: `DVALIN_CAS_DIR`, `DVALIN_CACHE_DIR`, `DVALIN_WORKSPACES_DIR`, `DVALIN_WORKER_CONCURRENCY`, and `DVALIN_FORGE_CONFIG`.
+To dispatch queued Forge jobs against a running `dvalind` coordinator over HTTP/2 + `rustls` (or use `--queue-dir <path>` for a local file-backed queue; omit `--once` to poll continuously until `Ctrl+C`/`SIGTERM`):
+
+```sh
+dvalind mint-token \
+  --issuer-secret /tmp/dvalin-quickstart/server/issuer.json \
+  --issuer authority:local \
+  --subject worker:local-1 \
+  --repo demo \
+  --permissions read,write,worker \
+  --ttl-secs 3600 > /tmp/dvalin-quickstart/worker.token
+chmod 0600 /tmp/dvalin-quickstart/worker.token
+
+dvalin-worker \
+  --server https://127.0.0.1:8443 \
+  --token-file /tmp/dvalin-quickstart/worker.token \
+  --ca-cert /tmp/dvalin-quickstart/server/dvalind.crt.pem \
+  --cas-dir /tmp/dvalin-quickstart/worker/cas \
+  --cache-dir /tmp/dvalin-quickstart/worker/cache \
+  --workspaces-dir /tmp/dvalin-quickstart/worker/workspaces \
+  --concurrency 4 \
+  --env-ceiling PATH,HOME,LANG,LC_ALL,RUSTUP_HOME,CARGO_HOME \
+  --json \
+  --once
+```
+
+> [!NOTE]
+> `dvalin-worker` strips dangerous ambient credential variables (`AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `DVALIN_TOKEN`, `*SECRET*`, `*PASSWORD*`, `*PRIVATE_KEY*`, `*API_KEY*`) on startup and intersects per-target `env_allowlist` with `--env-ceiling`. On Linux hosts, pass `--require-isolation` to fail closed unless user/net/mount namespace isolation and `cgroups v2` setup succeed; production systemd deployment runs `dvalin-worker` under a dedicated unprivileged OS user (`dvalin-worker`) isolated from `dvalind` keys and `meta.db` (see [deploy/systemd/dvalin-worker.service](../deploy/systemd/dvalin-worker.service)).
+
+Environment variable fallbacks supported by `dvalin-worker`: `DVALIN_SERVER_URL`, `DVALIN_TOKEN`, `DVALIN_WORKER_TOKEN_FILE`, `DVALIN_CA_CERT`, `DVALIN_WORKER_QUEUE_DIR`, `DVALIN_WORKER_ID`, `DVALIN_CAS_DIR`, `DVALIN_CACHE_DIR`, `DVALIN_WORKSPACES_DIR`, `DVALIN_WORKER_CONCURRENCY`, `DVALIN_WORKER_ENV_CEILING`, and `DVALIN_FORGE_CONFIG`.
 
 ---
 
@@ -235,10 +263,19 @@ Useful thresholds for automated regression checks:
 
 ## 8. Check Prometheus `/metrics`, Hot SQLite Backup/Restore & CAS GC
 
-Scrape server metrics (`GET /metrics`) and run online operations commands locally against `/tmp/dvalin-quickstart/server/data`:
+Scrape server metrics (`GET /metrics`, which requires an Ed25519 capability token carrying `Permission::Worker` or `Permission::Admin`) and run online operations commands locally against `/tmp/dvalin-quickstart/server/data`:
 
 ```sh
+METRICS_TOKEN=$(dvalind mint-token \
+  --issuer-secret /tmp/dvalin-quickstart/server/issuer.json \
+  --issuer authority:local \
+  --subject ops:prometheus \
+  --repo demo \
+  --permissions admin \
+  --ttl-secs 3600 | python3 -c 'import json,sys; print(json.load(sys.stdin)["bearer"])')
+
 curl --cacert /tmp/dvalin-quickstart/server/dvalind.crt.pem \
+  -H "Authorization: Bearer $METRICS_TOKEN" \
   https://127.0.0.1:8443/metrics
 
 dvalind backup \

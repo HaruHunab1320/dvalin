@@ -125,10 +125,14 @@ sudo systemctl enable --now dvalind.service dvalin-worker.service
 
 ```bash
 curl --cacert /etc/dvalin/dvalind.crt.pem https://127.0.0.1:8443/v1/health
-curl --cacert /etc/dvalin/dvalind.crt.pem https://127.0.0.1:8443/metrics
+
+METRICS_TOKEN=$(jq -r .bearer /etc/dvalin-worker/worker.token)
+curl --cacert /etc/dvalin/dvalind.crt.pem \
+  -H "Authorization: Bearer ${METRICS_TOKEN}" \
+  https://127.0.0.1:8443/metrics
 ```
 
-> **Security note:** Both `/v1/health` and `/metrics` are unauthenticated so local health probes and Prometheus scrapers can reach them without capability tokens. Restrict port `8443` (or `/metrics`) to trusted loopback/internal scraper subnets via host firewall (`nftables`/`ufw`) or a local reverse proxy.
+> **Security note:** `/v1/health` is unauthenticated for local health probes, while `/metrics` requires an Ed25519 capability token carrying `Permission::Worker` or `Permission::Admin` (such as `/etc/dvalin-worker/worker.token` or a dedicated Prometheus scraper token). Continue restricting port `8443` to trusted loopback/internal scraper subnets via host firewall (`nftables`/`ufw`) or a local reverse proxy.
 
 ---
 
@@ -226,8 +230,11 @@ scrape_configs:
     scheme: https
     scrape_interval: 15s
     metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/dvalin-metrics.token
     tls_config:
-      ca_file: /etc/dvalin/tls/dvalind.crt.pem
+      ca_file: /etc/dvalin/dvalind.crt.pem
       server_name: localhost
     static_configs:
       - targets: ["127.0.0.1:8443"]

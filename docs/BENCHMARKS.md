@@ -3,7 +3,7 @@
 Dvalin ships a zero-cost, 100% local benchmark harness in [benches/run_benchmarks.sh](../benches/run_benchmarks.sh) covering Copy-on-Write workspace materialization, `O(edited)` status scanning, Forge Merkle graph pruning, Action Cache artifact hydration, and multi-agent chaos throughput (`dvalin-sim`).
 
 > [!NOTE]
-> Results below were captured directly from `./benches/run_benchmarks.sh --profile release` and `just sim` on commit `583056e` on `main`. Every reported figure comes verbatim from recorded benchmark artifacts and tool output.
+> Results below were captured directly from release benchmark runs and `dvalin-sim --json` on commit `9031d99` on `main` (M6 Pilot Hardening baseline, with authoritative server-side `diff_trees`, per-repo CAS ownership checks, and post-`clonefile()` walk removal). Every reported figure comes verbatim from recorded benchmark tool output.
 
 ---
 
@@ -29,8 +29,8 @@ Record this metadata alongside every published measurement:
 
 | Field | Value |
 | --- | --- |
-| **Git Commit SHA** | `583056e` |
-| **Cargo Profile** | `release` (`just sim` also captured in `dev`) |
+| **Git Commit SHA** | `9031d99` |
+| **Cargo Profile** | `release` |
 | **Host OS / Kernel** | `Darwin 27.2.0 arm64` |
 | **CPU Model & Logical Cores** | `Apple M2 Max` (`12` logical cores) |
 | **RAM** | `96 GiB` (`103,079,215,104` bytes) |
@@ -51,8 +51,13 @@ Record this metadata alongside every published measurement:
 - **Workload (`crates/dvalin-workspace/tests/cow_workspace.rs`):**
   1. Generates a synthetic Merkle tree of 100 directories x 100 files (`10,000` files) and warms `ProjectionCache` once.
   2. Measures `LocalWorkspaceProvider::materialize()` for a fresh workspace (`[bench-10k] materialize() elapsed = ... ms`).
-  3. Mutates `5` files across distinct subdirectories and measures `LocalWorkspaceProvider::status()` (`[bench-10k] status() elapsed = ... ms`).
-- **Enforced Test Budgets:** `materialize() < 200.0 ms`, `status() < 20.0 ms`, exact `5` `DirtyEntryKind::Modified` entries detected.
+  3. Verifies a cold post-materialize clean scan (`[bench-10k] cold_clean_status() elapsed = ... ms`, `dirty == []`).
+  4. Mutates `5` files across distinct subdirectories and measures warm `LocalWorkspaceProvider::status()` (`[bench-10k] post_edit_status() elapsed = ... ms`).
+- **Enforced Test Budgets:**
+  - `materialize()`: `< 50.0 ms` on true `O(1)` `LinuxOverlayFs`, `< 150.0 ms` on `MacOsClonefile` / `LinuxFiclone`, `< 300.0 ms` on `FallbackCopy`
+  - `cold_clean_status()`: `< 20.0 ms` on `LinuxOverlayFs`, `< 100.0 ms` on `MacOsClonefile` / `LinuxFiclone` / `FallbackCopy` (exact `[]`)
+  - `post_edit_status()`: `< 20.0 ms`, exact `5` `DirtyEntryKind::Modified` entries detected
+- **Platform Note (APFS Kernel Floor):** Direct `clonefile(2)` microbenchmarks on 100 directories x 100 files on macOS APFS show the XNU kernel syscall itself takes `82–112 ms` (`clonefile` recursively clones each directory entry in-kernel). Eliminating Dvalin's redundant post-`clonefile()` walk cuts total `materialize()` roughly in half (`185.69 ms -> 91.52 ms` release); sub-50 ms `10k` checkouts require a true `O(1)` mount backend (`LinuxOverlayFs`).
 
 ### B. 100-Target / 10,200-File Forge Merkle Pruning (`dvalin-forge`)
 
@@ -98,26 +103,27 @@ Record this metadata alongside every published measurement:
 
 ---
 
-## 4. Measured Results (`main` @ `583056e`, `--release`)
+## 4. Measured Results (`main` @ `9031d99`, `--release`)
 
-| Benchmark Suite | Key Metric | Target / Assertion | Measured Result (`583056e`, `release`) |
+| Benchmark Suite | Key Metric | Target / Assertion | Measured Result (`9031d99`, `release`) |
 | --- | --- | --- | --- |
-| `cow_workspace` (10k files) | `materialize()` elapsed | `< 200.0 ms` | **`185.69 ms`** (`MacOsClonefile`) |
-| `cow_workspace` (10k files, 5 edited) | `status()` elapsed | `< 20.0 ms` | **`14.80 ms`** (`dirty_count=5`) |
-| `graph_prune` (100 targets, 10,200 files) | `merkle_prune` latency / `subtrees_skipped` | `< 10 ms` / `>= 99` skipped | **`72 us` (`0.072 ms`)** / **`99` skipped** |
+| `cow_workspace` (10k files) | `materialize()` elapsed | `< 150.0 ms` (`MacOsClonefile`) / `< 50.0 ms` (`OverlayFS`) | **`91.52 ms`** (`MacOsClonefile`) |
+| `cow_workspace` (10k files, clean) | `cold_clean_status()` elapsed | `< 100.0 ms` (`dirty == []`) | **`56.86 ms`** (`dirty_count=0`) |
+| `cow_workspace` (10k files, 5 edited) | `post_edit_status()` elapsed | `< 20.0 ms` | **`11.11 ms`** (`dirty_count=5`) |
+| `graph_prune` (100 targets, 10,200 files) | `merkle_prune` latency / `subtrees_skipped` | `< 10 ms` / `>= 99` skipped | **`53 us` (`0.053 ms`)** / **`99` skipped** |
 | `graph_prune` (100 targets, 10,200 files) | `path_prune` latency | `< 10 ms` | **`2 us` (`0.002 ms`)** |
-| `action_cache` | Re-execution count on cache hit | `0` re-executions (`100%` hit) | **`0` re-executions** (`100%` hit, `0.15 s` total test) |
-| `dvalin-sim` (50 agents, seed 42) | `merges_per_sec` | — | **`10.51 merges/sec`** (`1252` ops in `14,274.52 ms`; `150` lands, `23` conflicts) |
-| `dvalin-sim` (50 agents, seed 42) | `workspace_setup_latency` (min / p50 / p95 / max ms) | — | **`1.72` / `30.74` / `189.08` / `656.84 ms`** (`150` setups) |
-| `dvalin-sim` (50 agents, seed 42) | `cas_hit_rate` | `> 0.99` | **`100.00%`** (`40,665` hits, `0` misses, `600` checkout-free queries) |
+| `action_cache` | Re-execution count on cache hit | `0` re-executions (`100%` hit) | **`0` re-executions** (`100%` hit, `0.16 s` total test) |
+| `dvalin-sim` (50 agents, seed 42) | `merges_per_sec` | — | **`5.45 merges/sec`** (`1252` ops in `27,512.12 ms`; `150` lands, `23` conflicts) |
+| `dvalin-sim` (50 agents, seed 42) | `workspace_setup_latency` (min / p50 / p95 / max ms) | — | **`1.61` / `19.41` / `189.90` / `277.77 ms`** (`150` setups) |
+| `dvalin-sim` (50 agents, seed 42) | `cas_hit_rate` (`cas_ram_hits` / `cas_disk_hits`) | `> 0.99` | **`100.00%`** (`49,163` RAM hits / `0` disk hits / `0` misses; `600` checkout-free queries) |
 | `dvalin-sim` (50 agents, seed 42) | `lost_commits` / `merkle_root_verified` | `0` / `true` | **`0` / `true`** |
-| `dvalin-sim` (100 agents, seed 42) | `merges_per_sec` | — | **`11.51 merges/sec`** (`2516` ops in `26,075.09 ms`; `300` lands, `50` conflicts) |
-| `dvalin-sim` (100 agents, seed 42) | `workspace_setup_latency` (min / p50 / p95 / max ms) | `p95 < 200.0 ms` | **`1.63` / `16.88` / `76.74` / `842.02 ms`** (`300` setups) |
-| `dvalin-sim` (100 agents, seed 42) | `cas_hit_rate` | `> 0.99` | **`100.00%`** (`106,329` hits, `0` misses, `1,200` checkout-free queries) |
+| `dvalin-sim` (100 agents, seed 42) | `merges_per_sec` | — | **`5.88 merges/sec`** (`2516` ops in `51,022.20 ms`; `300` lands, `50` conflicts) |
+| `dvalin-sim` (100 agents, seed 42) | `workspace_setup_latency` (min / p50 / p95 / max ms) | `p95 < 200.0 ms` | **`1.61` / `10.16` / `70.07` / `997.86 ms`** (`300` setups) |
+| `dvalin-sim` (100 agents, seed 42) | `cas_hit_rate` (`cas_ram_hits` / `cas_disk_hits`) | `> 0.99` | **`100.00%`** (`125,469` RAM hits / `0` disk hits / `0` misses; `1,200` checkout-free queries) |
 | `dvalin-sim` (100 agents, seed 42) | `lost_commits` / `merkle_root_verified` | `0` / `true` | **`0` / `true`** |
 
 > [!TIP]
-> Reference `dev`-profile baseline via `just sim` (50 agents, seed `42`): `1252` ops, `150` lands (`9.25 merges/sec`), `min=1.80 ms` / `p50=6.61 ms` / `p95=203.62 ms`, `45,093` CAS hits / `0` misses (`100.0000%`), `lost_commits=0`, `merkle_root_verified=true`, `16,213.44 ms` elapsed.
+> `dvalin-sim` throughput reflects full M6 control-plane verification on every commit and read: authoritative server-side `diff_trees`, SQLite `repo_objects` CAS ownership tracking, and symlink/case-collision validation.
 
 ---
 
