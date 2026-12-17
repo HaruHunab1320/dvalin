@@ -451,6 +451,7 @@ mod tests {
                 BTreeSet::from([Permission::Read, Permission::Write]),
             ),
             issued_at_ms: 1_700_000_000_000,
+            not_before_ms: None,
             expires_at_ms: 1_700_003_600_000,
         };
 

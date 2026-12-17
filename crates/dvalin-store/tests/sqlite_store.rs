@@ -269,7 +269,7 @@ async fn wal_persistence_reopen_and_migration_idempotence() -> Result<(), BoxErr
         assert_eq!(schema_version(&raw)?, LATEST_SCHEMA_VERSION);
         let migration_rows: i64 =
             raw.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?;
-        assert_eq!(migration_rows, 1);
+        assert_eq!(migration_rows, LATEST_SCHEMA_VERSION);
     }
 
     let repo = RepoId::parse("persist-repo")?;
@@ -346,7 +346,7 @@ async fn wal_persistence_reopen_and_migration_idempotence() -> Result<(), BoxErr
     let raw = Connection::open(&db_path)?;
     let migration_rows: i64 =
         raw.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?;
-    assert_eq!(migration_rows, 1);
+    assert_eq!(migration_rows, LATEST_SCHEMA_VERSION);
 
     Ok(())
 }
@@ -932,6 +932,98 @@ async fn cas_ref_missing_expected_conflict_and_foreign_key_cascade() -> Result<(
     let after_paths: i64 =
         raw.query_row("SELECT COUNT(*) FROM changeset_paths", [], |r| r.get(0))?;
     assert_eq!(after_paths, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v2_repo_object_ownership_token_revocation_and_forge_job_leases() -> Result<(), BoxError> {
+    use dvalin_core::{BlobId, ObjectId, TreeId};
+    use dvalin_store::NewForgeJob;
+
+    let dir = TempDir::new()?;
+    let store = open_test_store(&dir).await?;
+    let repo_a = RepoId::parse("repo-a")?;
+    let repo_b = RepoId::parse("repo-b")?;
+
+    let blob_a = ObjectId::Blob(BlobId::hash_bytes(b"secret-a"));
+    let tree_a = ObjectId::Tree(TreeId::hash_canonical(b"tree-a"));
+    let blob_b = ObjectId::Blob(BlobId::hash_bytes(b"secret-b"));
+
+    store
+        .record_repo_objects(&repo_a, &[blob_a, tree_a], 10_000)
+        .await?;
+    store
+        .record_repo_objects(&repo_b, &[blob_b], 10_001)
+        .await?;
+
+    assert_eq!(
+        store
+            .repo_owns_objects(&repo_a, &[blob_a, tree_a, blob_b])
+            .await?,
+        vec![true, true, false]
+    );
+    assert_eq!(
+        store.repo_owns_objects(&repo_b, &[blob_a, blob_b]).await?,
+        vec![false, true]
+    );
+
+    assert!(!store.is_token_revoked("tok-abc").await?);
+    store
+        .revoke_token("tok-abc", 20_000, Some("compromised"))
+        .await?;
+    assert!(store.is_token_revoked("tok-abc").await?);
+
+    let enqueued = store
+        .enqueue_forge_job(NewForgeJob {
+            job_id: "job-1".to_owned(),
+            repo: repo_a.clone(),
+            spec_json: r#"{"head":"abc"}"#.to_owned(),
+            created_at_ms: 1_000,
+        })
+        .await?;
+    assert_eq!(enqueued.status, "queued");
+
+    let claimed1 = store.claim_forge_jobs("worker-1", 4, 5_000, 1_100).await?;
+    assert_eq!(claimed1.len(), 1);
+    let lease1 = claimed1[0].lease_id.clone().ok_or("missing lease_id")?;
+    assert_eq!(
+        store.claim_forge_jobs("worker-2", 4, 5_000, 1_200).await?,
+        Vec::new()
+    );
+
+    // Heartbeat extends lease beyond original 6_100 expiry.
+    let hb = store
+        .heartbeat_forge_job("job-1", "worker-1", &lease1, 10_000, 2_000)
+        .await?
+        .ok_or("expected heartbeat match")?;
+    assert_eq!(hb.lease_expires_at_ms, Some(10_000));
+
+    // Once expired at 10_001, worker-2 can reclaim cleanly.
+    let claimed2 = store.claim_forge_jobs("worker-2", 4, 5_000, 10_001).await?;
+    assert_eq!(claimed2.len(), 1);
+    let lease2 = claimed2[0].lease_id.clone().ok_or("missing lease_id")?;
+    assert_ne!(lease1, lease2);
+
+    // Stale lease1 completion is rejected; active lease2 completes cleanly.
+    assert!(
+        store
+            .complete_forge_job("job-1", "worker-1", &lease1, "passed", None, 10_500)
+            .await?
+            .is_none()
+    );
+    let done = store
+        .complete_forge_job(
+            "job-1",
+            "worker-2",
+            &lease2,
+            "passed",
+            Some(r#"{"ok":true}"#),
+            10_600,
+        )
+        .await?
+        .ok_or("expected lease2 completion")?;
+    assert_eq!(done.status, "passed");
 
     Ok(())
 }

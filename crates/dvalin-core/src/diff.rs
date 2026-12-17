@@ -12,6 +12,15 @@ use crate::merkle::{LeafEntry, LeafKind, MerkleTreeSnapshot, build_merkle_tree};
 use crate::path::CanonicalPath;
 use crate::tree::{EntryKind, Tree, TreeEntry};
 
+/// Maximum directory tree depth tolerated during Merkle diff/subtree walks.
+pub const MAX_MERKLE_WALK_DEPTH: usize = 256;
+
+/// Maximum tree node expansions tolerated during a single Merkle walk (guards against diamond-DAG bombs).
+pub const MAX_MERKLE_WALK_NODES: usize = 500_000;
+
+/// Maximum deltas or subtree entries emitted during a single Merkle walk.
+pub const MAX_MERKLE_WALK_ENTRIES: usize = 1_000_000;
+
 /// Synchronous read-only lookup interface for canonical directory [`Tree`] nodes.
 pub trait TreeLookup {
     /// Looks up a directory [`Tree`] by its canonical [`TreeId`].
@@ -144,6 +153,7 @@ struct DiffWalker<'a> {
     new_store: &'a dyn TreeLookup,
     old_active: BTreeSet<TreeId>,
     new_active: BTreeSet<TreeId>,
+    nodes_visited: usize,
     deltas: Vec<PathDelta>,
     patch_ops: Option<Vec<TreePatchOp>>,
 }
@@ -159,9 +169,25 @@ impl<'a> DiffWalker<'a> {
             new_store,
             old_active: BTreeSet::new(),
             new_active: BTreeSet::new(),
+            nodes_visited: 0,
             deltas: Vec::new(),
             patch_ops: collect_patch.then(Vec::new),
         }
+    }
+
+    fn record_visit(&mut self, depth: usize) -> Result<()> {
+        if depth > MAX_MERKLE_WALK_DEPTH {
+            return Err(DvalinError::InvalidTree(format!(
+                "Merkle tree walk depth {depth} exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})"
+            )));
+        }
+        self.nodes_visited = self.nodes_visited.saturating_add(1);
+        if self.nodes_visited > MAX_MERKLE_WALK_NODES {
+            return Err(DvalinError::InvalidTree(format!(
+                "Merkle tree walk exceeded MAX_MERKLE_WALK_NODES ({MAX_MERKLE_WALK_NODES})"
+            )));
+        }
+        Ok(())
     }
 
     fn push_leaf_delta(
@@ -170,6 +196,11 @@ impl<'a> DiffWalker<'a> {
         kind: DeltaKind,
         entry: Option<&TreeEntry>,
     ) -> Result<()> {
+        if self.deltas.len() >= MAX_MERKLE_WALK_ENTRIES {
+            return Err(DvalinError::InvalidTree(format!(
+                "Merkle tree diff exceeded MAX_MERKLE_WALK_ENTRIES ({MAX_MERKLE_WALK_ENTRIES})"
+            )));
+        }
         self.deltas.push(PathDelta {
             path: path.clone(),
             kind,
@@ -195,7 +226,9 @@ impl<'a> DiffWalker<'a> {
         tree_id: TreeId,
         prefix: Option<&CanonicalPath>,
         is_new_side: bool,
+        depth: usize,
     ) -> Result<()> {
+        self.record_visit(depth)?;
         let active = if is_new_side {
             &mut self.new_active
         } else {
@@ -226,7 +259,7 @@ impl<'a> DiffWalker<'a> {
                     self.push_leaf_delta(child_path, delta_kind, Some(entry))?;
                 }
                 EntryKind::Tree { id } => {
-                    self.collect_side(id, Some(&child_path), is_new_side)?;
+                    self.collect_side(id, Some(&child_path), is_new_side, depth + 1)?;
                 }
             }
         }
@@ -245,6 +278,7 @@ impl<'a> DiffWalker<'a> {
         entry: &TreeEntry,
         prefix: Option<&CanonicalPath>,
         is_new_side: bool,
+        depth: usize,
     ) -> Result<()> {
         let child_path = join_child_path(prefix, &entry.name)?;
         let delta_kind = if is_new_side {
@@ -256,7 +290,9 @@ impl<'a> DiffWalker<'a> {
             EntryKind::Blob { .. } | EntryKind::Symlink { .. } => {
                 self.push_leaf_delta(child_path, delta_kind, Some(entry))
             }
-            EntryKind::Tree { id } => self.collect_side(id, Some(&child_path), is_new_side),
+            EntryKind::Tree { id } => {
+                self.collect_side(id, Some(&child_path), is_new_side, depth + 1)
+            }
         }
     }
 
@@ -265,12 +301,13 @@ impl<'a> DiffWalker<'a> {
         old_entry: &TreeEntry,
         new_entry: &TreeEntry,
         prefix: Option<&CanonicalPath>,
+        depth: usize,
     ) -> Result<()> {
         let child_path = join_child_path(prefix, &old_entry.name)?;
         match (old_entry.kind, new_entry.kind) {
             (EntryKind::Tree { id: osub }, EntryKind::Tree { id: nsub }) => {
                 if osub != nsub {
-                    self.diff(Some(osub), Some(nsub), Some(&child_path))?;
+                    self.diff(Some(osub), Some(nsub), Some(&child_path), depth + 1)?;
                 }
                 Ok(())
             }
@@ -285,10 +322,10 @@ impl<'a> DiffWalker<'a> {
             }
             (EntryKind::Blob { .. } | EntryKind::Symlink { .. }, EntryKind::Tree { id: nsub }) => {
                 self.push_leaf_delta(child_path.clone(), DeltaKind::Deleted, None)?;
-                self.collect_side(nsub, Some(&child_path), true)
+                self.collect_side(nsub, Some(&child_path), true, depth + 1)
             }
             (EntryKind::Tree { id: osub }, EntryKind::Blob { .. } | EntryKind::Symlink { .. }) => {
-                self.collect_side(osub, Some(&child_path), false)?;
+                self.collect_side(osub, Some(&child_path), false, depth + 1)?;
                 self.push_leaf_delta(child_path, DeltaKind::Added, Some(new_entry))
             }
         }
@@ -299,13 +336,15 @@ impl<'a> DiffWalker<'a> {
         old_id: Option<TreeId>,
         new_id: Option<TreeId>,
         prefix: Option<&CanonicalPath>,
+        depth: usize,
     ) -> Result<()> {
         match (old_id, new_id) {
             (None, None) => Ok(()),
             (Some(oid), Some(nid)) if oid == nid => Ok(()),
-            (None, Some(nid)) => self.collect_side(nid, prefix, true),
-            (Some(oid), None) => self.collect_side(oid, prefix, false),
+            (None, Some(nid)) => self.collect_side(nid, prefix, true, depth),
+            (Some(oid), None) => self.collect_side(oid, prefix, false, depth),
             (Some(oid), Some(nid)) => {
+                self.record_visit(depth)?;
                 if !self.old_active.insert(oid) {
                     return Err(DvalinError::InvalidTree(format!(
                         "cycle detected in old Merkle tree at `{oid}`"
@@ -326,25 +365,25 @@ impl<'a> DiffWalker<'a> {
                     match (old_iter.peek(), new_iter.peek()) {
                         (None, None) => break,
                         (Some(&old_entry), None) => {
-                            self.handle_single_side(old_entry, prefix, false)?;
+                            self.handle_single_side(old_entry, prefix, false, depth)?;
                             old_iter.next();
                         }
                         (None, Some(&new_entry)) => {
-                            self.handle_single_side(new_entry, prefix, true)?;
+                            self.handle_single_side(new_entry, prefix, true, depth)?;
                             new_iter.next();
                         }
                         (Some(&old_entry), Some(&new_entry)) => {
                             match old_entry.name.cmp(&new_entry.name) {
                                 Ordering::Less => {
-                                    self.handle_single_side(old_entry, prefix, false)?;
+                                    self.handle_single_side(old_entry, prefix, false, depth)?;
                                     old_iter.next();
                                 }
                                 Ordering::Greater => {
-                                    self.handle_single_side(new_entry, prefix, true)?;
+                                    self.handle_single_side(new_entry, prefix, true, depth)?;
                                     new_iter.next();
                                 }
                                 Ordering::Equal => {
-                                    self.handle_both(old_entry, new_entry, prefix)?;
+                                    self.handle_both(old_entry, new_entry, prefix, depth)?;
                                     old_iter.next();
                                     new_iter.next();
                                 }
@@ -409,7 +448,7 @@ pub fn diff_trees(
     new_store: &dyn TreeLookup,
 ) -> Result<Vec<PathDelta>> {
     let mut walker = DiffWalker::new(old_store, new_store, false);
-    walker.diff(old_root.copied(), new_root.copied(), None)?;
+    walker.diff(old_root.copied(), new_root.copied(), None, 0)?;
     walker.deltas.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(walker.deltas)
 }
@@ -419,6 +458,7 @@ struct SubtreeWalker<'a> {
     new_store: &'a dyn TreeLookup,
     old_active: BTreeSet<TreeId>,
     new_active: BTreeSet<TreeId>,
+    nodes_visited: usize,
     out: Vec<SubtreeHashDelta>,
 }
 
@@ -429,8 +469,34 @@ impl<'a> SubtreeWalker<'a> {
             new_store,
             old_active: BTreeSet::new(),
             new_active: BTreeSet::new(),
+            nodes_visited: 0,
             out: Vec::new(),
         }
+    }
+
+    fn record_visit(&mut self, depth: usize) -> Result<()> {
+        if depth > MAX_MERKLE_WALK_DEPTH {
+            return Err(DvalinError::InvalidTree(format!(
+                "Merkle subtree walk depth {depth} exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})"
+            )));
+        }
+        self.nodes_visited = self.nodes_visited.saturating_add(1);
+        if self.nodes_visited > MAX_MERKLE_WALK_NODES {
+            return Err(DvalinError::InvalidTree(format!(
+                "Merkle subtree walk exceeded MAX_MERKLE_WALK_NODES ({MAX_MERKLE_WALK_NODES})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn push_delta(&mut self, delta: SubtreeHashDelta) -> Result<()> {
+        if self.out.len() >= MAX_MERKLE_WALK_ENTRIES {
+            return Err(DvalinError::InvalidTree(format!(
+                "Merkle subtree walk exceeded MAX_MERKLE_WALK_ENTRIES ({MAX_MERKLE_WALK_ENTRIES})"
+            )));
+        }
+        self.out.push(delta);
+        Ok(())
     }
 
     fn collect_side(
@@ -438,7 +504,9 @@ impl<'a> SubtreeWalker<'a> {
         tree_id: TreeId,
         prefix: Option<&CanonicalPath>,
         is_new_side: bool,
+        depth: usize,
     ) -> Result<()> {
+        self.record_visit(depth)?;
         let active = if is_new_side {
             &mut self.new_active
         } else {
@@ -464,12 +532,12 @@ impl<'a> SubtreeWalker<'a> {
                 } else {
                     (Some(id), None)
                 };
-                self.out.push(SubtreeHashDelta {
+                self.push_delta(SubtreeHashDelta {
                     directory: Some(child_dir.clone()),
                     old_tree,
                     new_tree,
-                });
-                self.collect_side(id, Some(&child_dir), is_new_side)?;
+                })?;
+                self.collect_side(id, Some(&child_dir), is_new_side, depth + 1)?;
             }
         }
 
@@ -487,13 +555,14 @@ impl<'a> SubtreeWalker<'a> {
         entry: &TreeEntry,
         prefix: Option<&CanonicalPath>,
         is_new_side: bool,
+        depth: usize,
     ) -> Result<()> {
         if let EntryKind::Tree { id } = entry.kind {
             let child_dir = join_child_path(prefix, &entry.name)?;
             if is_new_side {
-                self.walk(None, Some(id), Some(&child_dir))?;
+                self.walk(None, Some(id), Some(&child_dir), depth + 1)?;
             } else {
-                self.walk(Some(id), None, Some(&child_dir))?;
+                self.walk(Some(id), None, Some(&child_dir), depth + 1)?;
             }
         }
         Ok(())
@@ -504,17 +573,22 @@ impl<'a> SubtreeWalker<'a> {
         old_entry: &TreeEntry,
         new_entry: &TreeEntry,
         prefix: Option<&CanonicalPath>,
+        depth: usize,
     ) -> Result<()> {
         let child_dir = join_child_path(prefix, &old_entry.name)?;
         match (old_entry.kind, new_entry.kind) {
             (EntryKind::Tree { id: osub }, EntryKind::Tree { id: nsub }) => {
                 if osub != nsub {
-                    self.walk(Some(osub), Some(nsub), Some(&child_dir))?;
+                    self.walk(Some(osub), Some(nsub), Some(&child_dir), depth + 1)?;
                 }
                 Ok(())
             }
-            (EntryKind::Tree { id: osub }, _) => self.walk(Some(osub), None, Some(&child_dir)),
-            (_, EntryKind::Tree { id: nsub }) => self.walk(None, Some(nsub), Some(&child_dir)),
+            (EntryKind::Tree { id: osub }, _) => {
+                self.walk(Some(osub), None, Some(&child_dir), depth + 1)
+            }
+            (_, EntryKind::Tree { id: nsub }) => {
+                self.walk(None, Some(nsub), Some(&child_dir), depth + 1)
+            }
             _ => Ok(()),
         }
     }
@@ -524,32 +598,34 @@ impl<'a> SubtreeWalker<'a> {
         old_id: Option<TreeId>,
         new_id: Option<TreeId>,
         prefix: Option<&CanonicalPath>,
+        depth: usize,
     ) -> Result<()> {
         match (old_id, new_id) {
             (None, None) => Ok(()),
             (Some(oid), Some(nid)) if oid == nid => Ok(()),
             (None, Some(nid)) => {
-                self.out.push(SubtreeHashDelta {
+                self.push_delta(SubtreeHashDelta {
                     directory: prefix.cloned(),
                     old_tree: None,
                     new_tree: Some(nid),
-                });
-                self.collect_side(nid, prefix, true)
+                })?;
+                self.collect_side(nid, prefix, true, depth)
             }
             (Some(oid), None) => {
-                self.out.push(SubtreeHashDelta {
+                self.push_delta(SubtreeHashDelta {
                     directory: prefix.cloned(),
                     old_tree: Some(oid),
                     new_tree: None,
-                });
-                self.collect_side(oid, prefix, false)
+                })?;
+                self.collect_side(oid, prefix, false, depth)
             }
             (Some(oid), Some(nid)) => {
-                self.out.push(SubtreeHashDelta {
+                self.record_visit(depth)?;
+                self.push_delta(SubtreeHashDelta {
                     directory: prefix.cloned(),
                     old_tree: Some(oid),
                     new_tree: Some(nid),
-                });
+                })?;
                 if !self.old_active.insert(oid) {
                     return Err(DvalinError::InvalidTree(format!(
                         "cycle detected in old Merkle tree at `{oid}`"
@@ -570,25 +646,25 @@ impl<'a> SubtreeWalker<'a> {
                     match (old_iter.peek(), new_iter.peek()) {
                         (None, None) => break,
                         (Some(&old_entry), None) => {
-                            self.handle_single_side(old_entry, prefix, false)?;
+                            self.handle_single_side(old_entry, prefix, false, depth)?;
                             old_iter.next();
                         }
                         (None, Some(&new_entry)) => {
-                            self.handle_single_side(new_entry, prefix, true)?;
+                            self.handle_single_side(new_entry, prefix, true, depth)?;
                             new_iter.next();
                         }
                         (Some(&old_entry), Some(&new_entry)) => {
                             match old_entry.name.cmp(&new_entry.name) {
                                 Ordering::Less => {
-                                    self.handle_single_side(old_entry, prefix, false)?;
+                                    self.handle_single_side(old_entry, prefix, false, depth)?;
                                     old_iter.next();
                                 }
                                 Ordering::Greater => {
-                                    self.handle_single_side(new_entry, prefix, true)?;
+                                    self.handle_single_side(new_entry, prefix, true, depth)?;
                                     new_iter.next();
                                 }
                                 Ordering::Equal => {
-                                    self.handle_both(old_entry, new_entry, prefix)?;
+                                    self.handle_both(old_entry, new_entry, prefix, depth)?;
                                     old_iter.next();
                                     new_iter.next();
                                 }
@@ -621,7 +697,7 @@ pub fn affected_subtrees(
     new_store: &dyn TreeLookup,
 ) -> Result<Vec<SubtreeHashDelta>> {
     let mut walker = SubtreeWalker::new(old_store, new_store);
-    walker.walk(old_root.copied(), new_root.copied(), None)?;
+    walker.walk(old_root.copied(), new_root.copied(), None, 0)?;
     walker.out.sort_by(|a, b| a.directory.cmp(&b.directory));
     Ok(walker.out)
 }
@@ -636,7 +712,7 @@ pub fn affected_subtrees(
 /// missing or malformed tree nodes.
 pub fn diff_snapshots(old: &MerkleTreeSnapshot, new: &MerkleTreeSnapshot) -> Result<TreePatch> {
     let mut walker = DiffWalker::new(old, new, true);
-    walker.diff(Some(old.root), Some(new.root), None)?;
+    walker.diff(Some(old.root), Some(new.root), None, 0)?;
     let mut ops = walker.patch_ops.unwrap_or_default();
     ops.sort_by(|a, b| a.path().cmp(b.path()));
     Ok(TreePatch {
@@ -863,6 +939,50 @@ mod tests {
         assert!(!patch.is_empty());
 
         assert!(apply_patch(&new_snap, &patch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn diamond_dag_bomb_is_bounded_by_walk_limits() -> Result<()> {
+        use crate::FileMode;
+        let mut leaf = Tree::new();
+        leaf.insert(TreeEntry {
+            name: "f".to_owned(),
+            mode: FileMode::Regular,
+            kind: EntryKind::Blob {
+                id: BlobId::hash_bytes(b"leaf"),
+                size: 4,
+            },
+        })?;
+        let mut store = BTreeMap::new();
+        let mut child_id = leaf.compute_id()?;
+        store.insert(child_id, leaf);
+
+        for _level in 0..22 {
+            let mut parent = Tree::new();
+            parent.insert(TreeEntry {
+                name: "a".to_owned(),
+                mode: FileMode::Directory,
+                kind: EntryKind::Tree { id: child_id },
+            })?;
+            parent.insert(TreeEntry {
+                name: "b".to_owned(),
+                mode: FileMode::Directory,
+                kind: EntryKind::Tree { id: child_id },
+            })?;
+            child_id = parent.compute_id()?;
+            store.insert(child_id, parent);
+        }
+
+        let empty_store = BTreeMap::new();
+        assert!(matches!(
+            diff_trees(None, Some(&child_id), &empty_store, &store),
+            Err(DvalinError::InvalidTree(_))
+        ));
+        assert!(matches!(
+            affected_subtrees(None, Some(&child_id), &empty_store, &store),
+            Err(DvalinError::InvalidTree(_))
+        ));
         Ok(())
     }
 }

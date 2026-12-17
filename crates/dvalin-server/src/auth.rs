@@ -182,6 +182,7 @@ pub fn mint_scoped_token(
         subject_public_key,
         scope,
         issued_at_ms,
+        not_before_ms: None,
         expires_at_ms,
     };
     mint_capability_token(issuer_key, payload)

@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::error::StoreError;
 
 /// Highest schema migration version known to this build of `dvalin-store`.
-pub const LATEST_SCHEMA_VERSION: i64 = 1;
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
 struct Migration {
     version: i64,
@@ -78,11 +78,55 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_repo
     ON audit_log(repo, seq);
 ";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "v001_initial",
-    sql: V001_INITIAL_SQL,
-}];
+const V002_SECURITY_AND_FORGE_SQL: &str = r"
+CREATE TABLE IF NOT EXISTS repo_objects (
+    repo TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (repo, object_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_repo_objects_object
+    ON repo_objects(object_id, repo);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    token_id TEXT PRIMARY KEY,
+    revoked_at_ms INTEGER NOT NULL,
+    reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS forge_jobs (
+    job_id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    worker_id TEXT,
+    lease_id TEXT,
+    lease_expires_at_ms INTEGER,
+    result_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_forge_jobs_claim
+    ON forge_jobs(status, lease_expires_at_ms, created_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_forge_jobs_repo
+    ON forge_jobs(repo, created_at_ms DESC);
+";
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "v001_initial",
+        sql: V001_INITIAL_SQL,
+    },
+    Migration {
+        version: 2,
+        name: "v002_security_and_forge",
+        sql: V002_SECURITY_AND_FORGE_SQL,
+    },
+];
 
 fn current_epoch_ms() -> i64 {
     SystemTime::now()

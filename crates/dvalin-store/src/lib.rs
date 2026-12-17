@@ -38,4 +38,4 @@ pub use backup::{
 };
 pub use error::StoreError;
 pub use migrations::{LATEST_SCHEMA_VERSION, run_migrations, schema_version};
-pub use sqlite::{SqliteMetadataStore, SqliteStoreConfig};
+pub use sqlite::{NewForgeJob, SqliteMetadataStore, SqliteStoreConfig, StoredForgeJob};

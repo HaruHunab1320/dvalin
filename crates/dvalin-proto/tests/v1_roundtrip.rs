@@ -80,6 +80,7 @@ fn auth_and_version_round_trip() -> Result<(), BoxError> {
             subject_public_key: pub_key,
             scope,
             issued_at_ms: 1_700_000_000_000,
+            not_before_ms: None,
             expires_at_ms: 1_700_003_600_000,
         },
         signature: sig,

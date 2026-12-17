@@ -49,12 +49,14 @@ impl LocalCasConfig {
     }
 }
 
-/// Snapshot of in-memory LRU hot cache statistics for [`LocalNvmeCas`].
+/// Snapshot of in-memory LRU hot cache and disk read statistics for [`LocalNvmeCas`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CasCacheStats {
-    /// Number of object reads served directly from the hot cache.
+    /// Number of object reads served directly from the in-memory LRU hot cache.
     pub hits: u64,
-    /// Number of object reads that missed the hot cache and hit disk (or were absent).
+    /// Number of object reads served from `NVMe` disk after missing the in-memory LRU cache.
+    pub disk_hits: u64,
+    /// Number of object reads that missed the in-memory LRU hot cache.
     pub misses: u64,
     /// Current number of cached objects.
     pub entries: usize,
@@ -66,6 +68,7 @@ struct HotCacheState {
     entries: LruCache<ObjectId, Arc<Vec<u8>>>,
     bytes_used: usize,
     hits: u64,
+    disk_hits: u64,
     misses: u64,
 }
 
@@ -75,6 +78,7 @@ impl fmt::Debug for HotCacheState {
             .field("entries", &self.entries.len())
             .field("bytes_used", &self.bytes_used)
             .field("hits", &self.hits)
+            .field("disk_hits", &self.disk_hits)
             .field("misses", &self.misses)
             .finish()
     }
@@ -115,6 +119,7 @@ impl LocalNvmeCas {
             entries: LruCache::unbounded(),
             bytes_used: 0,
             hits: 0,
+            disk_hits: 0,
             misses: 0,
         };
 
@@ -156,6 +161,7 @@ impl LocalNvmeCas {
             .unwrap_or_else(PoisonError::into_inner);
         CasCacheStats {
             hits: state.hits,
+            disk_hits: state.disk_hits,
             misses: state.misses,
             entries: state.entries.len(),
             bytes_used: state.bytes_used,
@@ -240,7 +246,7 @@ impl LocalNvmeCas {
         let target_path = self.shard_path(&id);
         let strict = self.inner.config.strict_read_verify;
 
-        run_blocking(move || {
+        let compressed = run_blocking(move || {
             let compressed = match fs::read(&target_path) {
                 Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -255,7 +261,10 @@ impl LocalNvmeCas {
 
             Ok(compressed)
         })
-        .await
+        .await?;
+
+        self.record_disk_hit();
+        Ok(compressed)
     }
 
     pub(crate) async fn finish_and_persist_encoder(
@@ -272,6 +281,15 @@ impl LocalNvmeCas {
             persist_temp_file_sync(&id, tmp_file, &target_path)
         })
         .await
+    }
+
+    fn record_disk_hit(&self) {
+        let mut state = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.disk_hits = state.disk_hits.saturating_add(1);
     }
 
     fn cache_get(&self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
@@ -375,6 +393,7 @@ impl LocalNvmeCas {
         })
         .await?;
 
+        self.record_disk_hit();
         let shared = Arc::new(plain);
         self.cache_insert(id, Arc::clone(&shared));
         Ok((*shared).clone())

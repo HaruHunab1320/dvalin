@@ -1,6 +1,7 @@
 //! Canonical repository-relative path validation and traversal prevention.
 
 use core::fmt;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -11,6 +12,11 @@ pub const MAX_SEGMENT_BYTES: usize = 255;
 
 /// Maximum UTF-8 byte length of a complete canonical relative path.
 pub const MAX_PATH_BYTES: usize = 4096;
+
+/// Maximum number of symlink hops expanded when validating chained symlinks in a tree.
+pub const MAX_SYMLINK_HOPS: usize = 32;
+
+const MAX_SYMLINK_QUEUE_STEPS: usize = 4096;
 
 /// Validates a single directory entry name or path segment.
 ///
@@ -162,10 +168,10 @@ impl CanonicalPath {
             .is_some_and(|rest| rest.starts_with('/'))
     }
 
-    /// Returns an ASCII-lowercased collision key for detecting case-insensitive filesystem clashes.
+    /// Returns a lowercased collision key for detecting case-insensitive filesystem clashes.
     #[must_use]
     pub fn case_folded_key(&self) -> String {
-        self.0.to_ascii_lowercase()
+        self.0.to_lowercase()
     }
 
     /// Appends a validated child segment to `self`.
@@ -292,6 +298,147 @@ pub fn validate_symlink_target(link_path: &CanonicalPath, raw_target: &str) -> R
     Ok(())
 }
 
+/// Verifies that no two entries in `paths` collide under case-insensitive path folding
+/// ([`CanonicalPath::case_folded_key`]).
+///
+/// # Errors
+///
+/// Returns [`DvalinError::InvalidPath`] if any two distinct paths fold to the same key.
+pub fn validate_tree_case_collisions<'a, I>(paths: I) -> Result<()>
+where
+    I: IntoIterator<Item = &'a CanonicalPath>,
+{
+    let mut seen: BTreeMap<String, &'a CanonicalPath> = BTreeMap::new();
+    for path in paths {
+        let key = path.case_folded_key();
+        if let Some(existing) = seen.insert(key, path)
+            && existing != path
+        {
+            return Err(DvalinError::InvalidPath {
+                path: path.to_string(),
+                reason: format!(
+                    "path `{path}` collides case-insensitively with existing entry `{existing}`"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates every symlink and resolves multi-symlink chains across an entire tree manifest.
+///
+/// Rejects symlinks whose lexical or resolved multi-hop path traverses above the repository root,
+/// traverses another symlink exceeding [`MAX_SYMLINK_HOPS`] (including cycles), or escapes via
+/// `..` after traversing an intermediate symlink.
+///
+/// # Errors
+///
+/// Returns [`DvalinError::InvalidPath`] on malformed targets, case-folded symlink collisions,
+/// symlink loops, or multi-hop repository root escapes.
+pub fn validate_symlink_chains<'a, I>(symlinks: I) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a CanonicalPath, &'a str)>,
+{
+    let mut by_folded: BTreeMap<String, (&'a CanonicalPath, &'a str)> = BTreeMap::new();
+    let mut list: Vec<(&'a CanonicalPath, &'a str)> = Vec::new();
+    for (path, target) in symlinks {
+        validate_symlink_target(path, target)?;
+        let key = path.case_folded_key();
+        if let Some((existing, _)) = by_folded.insert(key, (path, target))
+            && existing != path
+        {
+            return Err(DvalinError::InvalidPath {
+                path: path.to_string(),
+                reason: format!("symlink `{path}` collides case-insensitively with `{existing}`"),
+            });
+        }
+        list.push((path, target));
+    }
+
+    for (link_path, raw_target) in list {
+        resolve_symlink_chain(link_path, raw_target, &by_folded)?;
+    }
+    Ok(())
+}
+
+fn push_target_segments_front(queue: &mut VecDeque<String>, raw_target: &str) {
+    let segments: Vec<&str> = raw_target
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    for seg in segments.into_iter().rev() {
+        queue.push_front(seg.to_owned());
+    }
+}
+
+fn resolve_symlink_chain(
+    link_path: &CanonicalPath,
+    raw_target: &str,
+    by_folded: &BTreeMap<String, (&CanonicalPath, &str)>,
+) -> Result<()> {
+    let mut resolved: Vec<String> = link_path
+        .parent()
+        .map_or_default(|parent| parent.segments().map(str::to_owned).collect());
+
+    let mut queue = VecDeque::new();
+    push_target_segments_front(&mut queue, raw_target);
+
+    let mut hops: usize = 0;
+    let mut steps: usize = 0;
+
+    while let Some(seg) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_SYMLINK_QUEUE_STEPS {
+            return Err(DvalinError::InvalidPath {
+                path: link_path.to_string(),
+                reason: format!(
+                    "symlink chain from `{link_path}` exceeded {MAX_SYMLINK_QUEUE_STEPS} resolution steps"
+                ),
+            });
+        }
+
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if resolved.pop().is_none() {
+                return Err(DvalinError::InvalidPath {
+                    path: raw_target.to_owned(),
+                    reason: format!(
+                        "symlink chain from `{link_path}` escapes above repository root"
+                    ),
+                });
+            }
+            continue;
+        }
+
+        if seg.len() > MAX_SEGMENT_BYTES {
+            return Err(DvalinError::InvalidPath {
+                path: raw_target.to_owned(),
+                reason: format!("symlink target segment exceeds {MAX_SEGMENT_BYTES} bytes"),
+            });
+        }
+
+        resolved.push(seg);
+        let folded_prefix = resolved.join("/").to_lowercase();
+        if let Some((_matched_path, next_target)) = by_folded.get(&folded_prefix) {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(DvalinError::InvalidPath {
+                    path: link_path.to_string(),
+                    reason: format!(
+                        "symlink chain from `{link_path}` exceeded {MAX_SYMLINK_HOPS} hops (possible cycle)"
+                    ),
+                });
+            }
+            let _ = resolved.pop();
+            push_target_segments_front(&mut queue, next_target);
+        }
+    }
+
+    Ok(())
+}
+
 impl fmt::Debug for CanonicalPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CanonicalPath({:?})", self.0)
@@ -370,6 +517,38 @@ mod tests {
         assert!(validate_symlink_target(&top_link, "sub/../../file").is_err());
         assert!(validate_symlink_target(&nested_link, "../../../escape").is_err());
         assert!(validate_symlink_target(&nested_link, "../../../a/b/bounce_back").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_chain_and_case_collision_validation_reject_escapes() -> Result<()> {
+        let up = CanonicalPath::parse("a/b/c/d/up")?;
+        let escape = CanonicalPath::parse("escape")?;
+        // Each individual target is lexically inside the repository, yet chaining them escapes!
+        validate_symlink_target(&up, "../../../..")?;
+        validate_symlink_target(&escape, "a/b/c/d/up/../../../../etc/passwd")?;
+        assert!(
+            validate_symlink_chains([
+                (&up, "../../../.."),
+                (&escape, "a/b/c/d/up/../../../../etc/passwd"),
+            ])
+            .is_err()
+        );
+
+        // Symlink loop detection.
+        let s1 = CanonicalPath::parse("dir/s1")?;
+        let s2 = CanonicalPath::parse("dir/s2")?;
+        assert!(validate_symlink_chains([(&s1, "s2"), (&s2, "s1")]).is_err());
+
+        // Safe multi-hop symlink chain inside workspace passes.
+        let link_a = CanonicalPath::parse("bin/tool")?;
+        let link_b = CanonicalPath::parse("bin/real")?;
+        validate_symlink_chains([(&link_a, "real"), (&link_b, "../src/lib.rs")])?;
+
+        // Case-folded collision detection.
+        let p1 = CanonicalPath::parse("src/Lib.rs")?;
+        let p2 = CanonicalPath::parse("src/lib.rs")?;
+        assert!(validate_tree_case_collisions([&p1, &p2]).is_err());
         Ok(())
     }
 }

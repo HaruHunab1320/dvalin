@@ -310,6 +310,45 @@ pub trait MetadataStore: Send + Sync {
         after_seq: Option<WalSeq>,
         limit: usize,
     ) -> Result<Vec<AuditEvent>>;
+
+    /// Records ownership of `object_ids` under `repo` for per-repository `CAS` isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvalinError::Storage`](crate::DvalinError::Storage) on backend failure.
+    async fn record_repo_objects(
+        &self,
+        repo: &RepoId,
+        object_ids: &[ObjectId],
+        recorded_at_ms: i64,
+    ) -> Result<()>;
+
+    /// Returns positional ownership flags indicating whether each object in `object_ids` belongs
+    /// to `repo`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvalinError::Storage`](crate::DvalinError::Storage) on backend failure.
+    async fn repo_owns_objects(&self, repo: &RepoId, object_ids: &[ObjectId]) -> Result<Vec<bool>>;
+
+    /// Marks `token_id` as revoked starting at `revoked_at_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvalinError::Storage`](crate::DvalinError::Storage) on backend failure.
+    async fn revoke_token(
+        &self,
+        token_id: &str,
+        revoked_at_ms: i64,
+        reason: Option<&str>,
+    ) -> Result<()>;
+
+    /// Returns `true` if `token_id` has been revoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DvalinError::Storage`](crate::DvalinError::Storage) on backend failure.
+    async fn is_token_revoked(&self, token_id: &str) -> Result<bool>;
 }
 
 /// Instant Copy-on-Write workspace materializer and dirty scanner (`dvalin-workspace`).

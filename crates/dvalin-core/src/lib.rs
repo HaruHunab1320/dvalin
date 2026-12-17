@@ -22,8 +22,8 @@ pub use changeset::{
     PathDelta, RefRecord, StoredChangeset, WorkspaceLease,
 };
 pub use diff::{
-    SubtreeHashDelta, TreeLookup, TreePatch, TreePatchOp, affected_subtrees, apply_patch,
-    diff_snapshots, diff_trees,
+    MAX_MERKLE_WALK_DEPTH, MAX_MERKLE_WALK_ENTRIES, MAX_MERKLE_WALK_NODES, SubtreeHashDelta,
+    TreeLookup, TreePatch, TreePatchOp, affected_subtrees, apply_patch, diff_snapshots, diff_trees,
 };
 pub use error::{DvalinError, Result};
 pub use hash::{
@@ -37,7 +37,8 @@ pub use merge::{
 };
 pub use merkle::{LeafEntry, LeafKind, MerkleTreeSnapshot, build_merkle_tree};
 pub use path::{
-    CanonicalPath, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, validate_segment, validate_symlink_target,
+    CanonicalPath, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, MAX_SYMLINK_HOPS, validate_segment,
+    validate_symlink_chains, validate_symlink_target, validate_tree_case_collisions,
 };
 pub use traits::{
     CasStore, ColdStore, DirtyEntry, DirtyEntryKind, MaterializeRequest, MetadataStore,

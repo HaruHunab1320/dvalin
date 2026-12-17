@@ -177,8 +177,35 @@ pub struct CapabilityTokenPayload {
     pub scope: CapabilityScope,
     /// Token issuance timestamp in milliseconds since Unix epoch.
     pub issued_at_ms: i64,
+    /// Optional earliest valid timestamp (`nbf`) in milliseconds since Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<i64>,
     /// Token expiration timestamp in milliseconds since Unix epoch.
     pub expires_at_ms: i64,
+}
+
+/// Header carrying the client proof-of-possession Unix epoch millisecond timestamp.
+pub const POP_TIMESTAMP_HEADER: &str = "x-dvalin-pop-timestamp";
+
+/// Header carrying the hex-encoded 64-byte `Ed25519` proof-of-possession signature.
+pub const POP_SIGNATURE_HEADER: &str = "x-dvalin-pop-signature";
+
+/// Maximum allowed clock skew in milliseconds for `Ed25519` proof-of-possession timestamps.
+pub const MAX_POP_CLOCK_SKEW_MS: i64 = 60_000;
+
+/// Constructs the canonical byte payload signed for HTTP `Ed25519` proof-of-possession.
+#[must_use]
+pub fn canonical_pop_signing_bytes(
+    method: &str,
+    path: &str,
+    token_id: &str,
+    timestamp_ms: i64,
+) -> Vec<u8> {
+    format!(
+        "dvalin:pop:v1\0{}\0{path}\0{token_id}\0{timestamp_ms}",
+        method.to_ascii_uppercase()
+    )
+    .into_bytes()
 }
 
 /// Signed capability token envelope transmitted in `Authorization` headers.

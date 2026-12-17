@@ -3,13 +3,14 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use dvalin_core::{
     ActorId, AuditEvent, BlameEntry, CanonicalPath, CasRefOutcome, Changeset, ChangesetId,
-    DeltaKind, DvalinError, MetadataStore, NewAuditEvent, PathDelta, RefName, RefRecord, RepoId,
-    StoredChangeset, TreeId, WalSeq, WorkspaceId, WorkspaceLease,
+    DeltaKind, DvalinError, MetadataStore, NewAuditEvent, ObjectId, PathDelta, RefName, RefRecord,
+    RepoId, StoredChangeset, TreeId, WalSeq, WorkspaceId, WorkspaceLease,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
@@ -19,6 +20,45 @@ use crate::migrations::{run_migrations, schema_version};
 
 const DEFAULT_READER_POOL_SIZE: usize = 8;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Input specification for inserting a queued coordinator Forge job into `SQLite`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewForgeJob {
+    /// Unique caller-supplied job identifier.
+    pub job_id: String,
+    /// Owning repository identifier.
+    pub repo: RepoId,
+    /// JSON-serialized `ForgeJobSpec` payload.
+    pub spec_json: String,
+    /// Creation timestamp in milliseconds since Unix epoch.
+    pub created_at_ms: i64,
+}
+
+/// Stored coordinator Forge job row persisted in the `SQLite` `forge_jobs` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredForgeJob {
+    /// Unique job identifier.
+    pub job_id: String,
+    /// Owning repository identifier.
+    pub repo: RepoId,
+    /// JSON-serialized `ForgeJobSpec` payload.
+    pub spec_json: String,
+    /// Current lifecycle status (`queued`, `running`, `passed`, `failed`, `cancelled`).
+    pub status: String,
+    /// Claiming worker identifier, if leased or completed.
+    pub worker_id: Option<String>,
+    /// Active lease token identifying the current execution attempt.
+    pub lease_id: Option<String>,
+    /// Lease expiration timestamp in milliseconds since Unix epoch.
+    pub lease_expires_at_ms: Option<i64>,
+    /// Optional JSON-serialized outcome/error payload.
+    pub result_json: Option<String>,
+    /// Creation timestamp in milliseconds since Unix epoch.
+    pub created_at_ms: i64,
+    /// Last modification timestamp in milliseconds since Unix epoch.
+    pub updated_at_ms: i64,
+}
 
 /// Configuration for [`SqliteMetadataStore`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +268,111 @@ impl SqliteMetadataStore {
         let mut guard = Arc::clone(&self.writer).lock_owned().await;
         tokio::task::spawn_blocking(move || op(&mut guard)).await?
     }
+
+    /// Inserts a new queued Forge job into `forge_jobs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on empty `job_id` or `SQLite` write failure.
+    pub async fn enqueue_forge_job(&self, job: NewForgeJob) -> Result<StoredForgeJob, StoreError> {
+        self.with_writer(move |conn| enqueue_forge_job_sync(conn, &job))
+            .await
+    }
+
+    /// Atomically claims up to `max_jobs` queued (or lease-expired) Forge jobs for `worker_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on invalid arguments or `SQLite` failure.
+    pub async fn claim_forge_jobs(
+        &self,
+        worker_id: &str,
+        max_jobs: usize,
+        lease_duration_ms: i64,
+        now_ms: i64,
+    ) -> Result<Vec<StoredForgeJob>, StoreError> {
+        let worker_id = worker_id.to_owned();
+        self.with_writer(move |conn| {
+            claim_forge_jobs_sync(conn, &worker_id, max_jobs, lease_duration_ms, now_ms)
+        })
+        .await
+    }
+
+    /// Extends an active Forge job lease matching `(job_id, worker_id, lease_id)`.
+    ///
+    /// Returns `Ok(None)` if the job does not exist or the lease does not match an active run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on `SQLite` failure.
+    pub async fn heartbeat_forge_job(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_id: &str,
+        new_expires_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<StoredForgeJob>, StoreError> {
+        let job_id = job_id.to_owned();
+        let worker_id = worker_id.to_owned();
+        let lease_id = lease_id.to_owned();
+        self.with_writer(move |conn| {
+            heartbeat_forge_job_sync(
+                conn,
+                &job_id,
+                &worker_id,
+                &lease_id,
+                new_expires_at_ms,
+                now_ms,
+            )
+        })
+        .await
+    }
+
+    /// Marks an active Forge job as terminal (`passed`, `failed`, or `cancelled`) if `lease_id`
+    /// matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on invalid status or `SQLite` failure.
+    pub async fn complete_forge_job(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        lease_id: &str,
+        status: &str,
+        result_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<StoredForgeJob>, StoreError> {
+        let job_id = job_id.to_owned();
+        let worker_id = worker_id.to_owned();
+        let lease_id = lease_id.to_owned();
+        let status = status.to_owned();
+        let result_json = result_json.map(str::to_owned);
+        self.with_writer(move |conn| {
+            complete_forge_job_sync(
+                conn,
+                &job_id,
+                &worker_id,
+                &lease_id,
+                &status,
+                result_json.as_deref(),
+                now_ms,
+            )
+        })
+        .await
+    }
+
+    /// Fetches a persisted Forge job row by `job_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on `SQLite` failure.
+    pub async fn get_forge_job(&self, job_id: &str) -> Result<Option<StoredForgeJob>, StoreError> {
+        let job_id = job_id.to_owned();
+        self.with_reader(move |conn| get_forge_job_sync(conn, &job_id))
+            .await
+    }
 }
 
 #[async_trait]
@@ -380,6 +525,55 @@ impl MetadataStore for SqliteMetadataStore {
     ) -> dvalin_core::Result<Vec<AuditEvent>> {
         let repo = repo.cloned();
         self.with_reader(move |conn| list_audit_events_sync(conn, repo.as_ref(), after_seq, limit))
+            .await
+            .map_err(DvalinError::from)
+    }
+
+    async fn record_repo_objects(
+        &self,
+        repo: &RepoId,
+        object_ids: &[ObjectId],
+        recorded_at_ms: i64,
+    ) -> dvalin_core::Result<()> {
+        let repo = repo.clone();
+        let object_ids = object_ids.to_vec();
+        self.with_writer(move |conn| {
+            record_repo_objects_sync(conn, &repo, &object_ids, recorded_at_ms)
+        })
+        .await
+        .map_err(DvalinError::from)
+    }
+
+    async fn repo_owns_objects(
+        &self,
+        repo: &RepoId,
+        object_ids: &[ObjectId],
+    ) -> dvalin_core::Result<Vec<bool>> {
+        let repo = repo.clone();
+        let object_ids = object_ids.to_vec();
+        self.with_reader(move |conn| repo_owns_objects_sync(conn, &repo, &object_ids))
+            .await
+            .map_err(DvalinError::from)
+    }
+
+    async fn revoke_token(
+        &self,
+        token_id: &str,
+        revoked_at_ms: i64,
+        reason: Option<&str>,
+    ) -> dvalin_core::Result<()> {
+        let token_id = token_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        self.with_writer(move |conn| {
+            revoke_token_sync(conn, &token_id, revoked_at_ms, reason.as_deref())
+        })
+        .await
+        .map_err(DvalinError::from)
+    }
+
+    async fn is_token_revoked(&self, token_id: &str) -> dvalin_core::Result<bool> {
+        let token_id = token_id.to_owned();
+        self.with_reader(move |conn| is_token_revoked_sync(conn, &token_id))
             .await
             .map_err(DvalinError::from)
     }
@@ -1197,4 +1391,307 @@ fn list_audit_events_sync(
             collect_audit_rows(rows)
         }
     }
+}
+
+fn object_id_storage_key(id: &ObjectId) -> String {
+    match id {
+        ObjectId::Blob(blob) => format!("blob:{}", blob.to_hex()),
+        ObjectId::Tree(tree) => format!("tree:{}", tree.to_hex()),
+    }
+}
+
+fn record_repo_objects_sync(
+    conn: &mut Connection,
+    repo: &RepoId,
+    object_ids: &[ObjectId],
+    recorded_at_ms: i64,
+) -> Result<(), StoreError> {
+    if object_ids.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO repo_objects (repo, object_id, recorded_at_ms)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for id in object_ids {
+            let key = object_id_storage_key(id);
+            stmt.execute(params![repo.as_str(), &key, recorded_at_ms])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn repo_owns_objects_sync(
+    conn: &Connection,
+    repo: &RepoId,
+    object_ids: &[ObjectId],
+) -> Result<Vec<bool>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM repo_objects WHERE repo = ?1 AND object_id = ?2
+        )",
+    )?;
+    let mut out = Vec::with_capacity(object_ids.len());
+    for id in object_ids {
+        let key = object_id_storage_key(id);
+        let owned: bool = stmt.query_row(params![repo.as_str(), &key], |row| row.get(0))?;
+        out.push(owned);
+    }
+    Ok(out)
+}
+
+fn revoke_token_sync(
+    conn: &mut Connection,
+    token_id: &str,
+    revoked_at_ms: i64,
+    reason: Option<&str>,
+) -> Result<(), StoreError> {
+    let trimmed = token_id.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidConfig(
+            "revoked token_id must not be empty".to_owned(),
+        ));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO revoked_tokens (token_id, revoked_at_ms, reason)
+         VALUES (?1, ?2, ?3)",
+        params![trimmed, revoked_at_ms, reason],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn is_token_revoked_sync(conn: &Connection, token_id: &str) -> Result<bool, StoreError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM revoked_tokens WHERE token_id = ?1)")?;
+    let revoked: bool = stmt.query_row(params![token_id.trim()], |row| row.get(0))?;
+    Ok(revoked)
+}
+
+struct RawForgeJobRow {
+    job_id: String,
+    repo: String,
+    spec_json: String,
+    status: String,
+    worker_id: Option<String>,
+    lease_id: Option<String>,
+    lease_expires_at_ms: Option<i64>,
+    result_json: Option<String>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+impl RawForgeJobRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            job_id: row.get(0)?,
+            repo: row.get(1)?,
+            spec_json: row.get(2)?,
+            status: row.get(3)?,
+            worker_id: row.get(4)?,
+            lease_id: row.get(5)?,
+            lease_expires_at_ms: row.get(6)?,
+            result_json: row.get(7)?,
+            created_at_ms: row.get(8)?,
+            updated_at_ms: row.get(9)?,
+        })
+    }
+
+    fn into_stored(self) -> Result<StoredForgeJob, StoreError> {
+        Ok(StoredForgeJob {
+            job_id: self.job_id,
+            repo: RepoId::parse(&self.repo)?,
+            spec_json: self.spec_json,
+            status: self.status,
+            worker_id: self.worker_id,
+            lease_id: self.lease_id,
+            lease_expires_at_ms: self.lease_expires_at_ms,
+            result_json: self.result_json,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+const SELECT_FORGE_JOB_SQL: &str = "
+SELECT job_id, repo, spec_json, status, worker_id, lease_id, lease_expires_at_ms, result_json, created_at_ms, updated_at_ms
+FROM forge_jobs
+WHERE job_id = ?1";
+
+fn get_forge_job_sync(
+    conn: &Connection,
+    job_id: &str,
+) -> Result<Option<StoredForgeJob>, StoreError> {
+    let mut stmt = conn.prepare_cached(SELECT_FORGE_JOB_SQL)?;
+    let row = stmt
+        .query_row(params![job_id], RawForgeJobRow::from_row)
+        .optional()?;
+    row.map(RawForgeJobRow::into_stored).transpose()
+}
+
+fn enqueue_forge_job_sync(
+    conn: &mut Connection,
+    job: &NewForgeJob,
+) -> Result<StoredForgeJob, StoreError> {
+    if job.job_id.trim().is_empty() {
+        return Err(StoreError::InvalidConfig(
+            "forge job_id must not be empty".to_owned(),
+        ));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO forge_jobs (
+            job_id, repo, spec_json, status, worker_id, lease_id, lease_expires_at_ms, result_json, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, 'queued', NULL, NULL, NULL, NULL, ?4, ?4)",
+        params![&job.job_id, job.repo.as_str(), &job.spec_json, job.created_at_ms],
+    )?;
+    let stored = tx
+        .query_row(
+            SELECT_FORGE_JOB_SQL,
+            params![&job.job_id],
+            RawForgeJobRow::from_row,
+        )?
+        .into_stored()?;
+    tx.commit()?;
+    Ok(stored)
+}
+
+fn claim_forge_jobs_sync(
+    conn: &mut Connection,
+    worker_id: &str,
+    max_jobs: usize,
+    lease_duration_ms: i64,
+    now_ms: i64,
+) -> Result<Vec<StoredForgeJob>, StoreError> {
+    if worker_id.trim().is_empty() {
+        return Err(StoreError::InvalidConfig(
+            "worker_id must not be empty".to_owned(),
+        ));
+    }
+    if max_jobs == 0 {
+        return Ok(Vec::new());
+    }
+    let lease_ms = lease_duration_ms.max(1);
+    let expires_at_ms = now_ms.saturating_add(lease_ms);
+    let limit_i64 = i64::try_from(max_jobs).unwrap_or(i64::MAX);
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE forge_jobs
+         SET status = 'queued', worker_id = NULL, lease_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?1
+         WHERE status = 'running' AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?1",
+        params![now_ms],
+    )?;
+
+    let mut candidate_ids = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT job_id FROM forge_jobs
+             WHERE status = 'queued'
+             ORDER BY created_at_ms ASC, job_id ASC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![limit_i64])?;
+        while let Some(row) = rows.next()? {
+            let job_id: String = row.get(0)?;
+            candidate_ids.push(job_id);
+        }
+    }
+
+    let mut claimed = Vec::with_capacity(candidate_ids.len());
+    for job_id in candidate_ids {
+        let seq = LEASE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let lease_id = format!("lease-{now_ms}-{seq}");
+        let updated = tx.execute(
+            "UPDATE forge_jobs
+             SET status = 'running', worker_id = ?1, lease_id = ?2, lease_expires_at_ms = ?3, updated_at_ms = ?4
+             WHERE job_id = ?5 AND status = 'queued'",
+            params![worker_id, &lease_id, expires_at_ms, now_ms, &job_id],
+        )?;
+        if updated == 1 {
+            let row = tx
+                .query_row(
+                    SELECT_FORGE_JOB_SQL,
+                    params![&job_id],
+                    RawForgeJobRow::from_row,
+                )?
+                .into_stored()?;
+            claimed.push(row);
+        }
+    }
+
+    tx.commit()?;
+    Ok(claimed)
+}
+
+fn heartbeat_forge_job_sync(
+    conn: &mut Connection,
+    job_id: &str,
+    worker_id: &str,
+    lease_id: &str,
+    new_expires_at_ms: i64,
+    now_ms: i64,
+) -> Result<Option<StoredForgeJob>, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = tx.execute(
+        "UPDATE forge_jobs
+         SET lease_expires_at_ms = ?1, updated_at_ms = ?2
+         WHERE job_id = ?3 AND status = 'running' AND worker_id = ?4 AND lease_id = ?5",
+        params![new_expires_at_ms, now_ms, job_id, worker_id, lease_id],
+    )?;
+    let row = if updated == 1 {
+        Some(
+            tx.query_row(
+                SELECT_FORGE_JOB_SQL,
+                params![job_id],
+                RawForgeJobRow::from_row,
+            )?
+            .into_stored()?,
+        )
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(row)
+}
+
+fn complete_forge_job_sync(
+    conn: &mut Connection,
+    job_id: &str,
+    worker_id: &str,
+    lease_id: &str,
+    status: &str,
+    result_json: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<StoredForgeJob>, StoreError> {
+    if !matches!(status, "passed" | "failed" | "cancelled") {
+        return Err(StoreError::InvalidConfig(format!(
+            "invalid terminal forge job status `{status}`"
+        )));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = tx.execute(
+        "UPDATE forge_jobs
+         SET status = ?1, result_json = ?2, lease_expires_at_ms = NULL, updated_at_ms = ?3
+         WHERE job_id = ?4 AND status = 'running' AND worker_id = ?5 AND lease_id = ?6",
+        params![status, result_json, now_ms, job_id, worker_id, lease_id],
+    )?;
+    let row = if updated == 1 {
+        Some(
+            tx.query_row(
+                SELECT_FORGE_JOB_SQL,
+                params![job_id],
+                RawForgeJobRow::from_row,
+            )?
+            .into_stored()?,
+        )
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(row)
 }

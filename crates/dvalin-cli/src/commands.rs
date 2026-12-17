@@ -2371,6 +2371,7 @@ fn cmd_auth_token_sign(cwd: &Path, args: &AuthTokenSignArgs) -> Result<SuccessOu
         subject_public_key,
         scope: CapabilityScope::new(repo, path_prefixes, permissions),
         issued_at_ms: now_ms,
+        not_before_ms: None,
         expires_at_ms,
     };
     let signed_token = sign_capability_token(&signing_key, &payload)?;
