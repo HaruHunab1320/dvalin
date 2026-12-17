@@ -16,9 +16,10 @@ use dvalin_core::{
     RepoId, Result as CoreResult, TreeId, WorkspaceBackendKind, WorkspaceHandle, WorkspaceId,
     WorkspaceProvider, WorkspaceStatus, build_merkle_tree,
 };
+use dvalin_forge::action_cache::{ActionCache, ActionKeyInput, CacheTrustTier};
 use dvalin_forge::sandbox::{CancelController, SandboxConfig, WorkerError};
 use dvalin_forge::worker::{
-    WarmWorkerPool, WorkerEvent, WorkerJob, WorkerJobResult, WorkerPoolConfig,
+    WarmWorkerPool, WorkerEvent, WorkerJob, WorkerJobResult, WorkerOutputCapture, WorkerPoolConfig,
 };
 use dvalin_workspace::{LocalWorkspaceConfig, LocalWorkspaceProvider};
 use tempfile::TempDir;
@@ -211,7 +212,8 @@ fn assert_event_stream_ordering(
 #[tokio::test]
 async fn parallel_cow_worker_pool_isolation_env_events_and_cleanup() -> TestResult {
     let temp = TempDir::new()?;
-    let default_sandbox = SandboxConfig::new(Duration::from_secs(15));
+    let default_sandbox =
+        SandboxConfig::new(Duration::from_secs(15)).with_env_allowlist(vec!["PATH".to_owned()]);
     let mut harness = setup_pool(&temp, 2, default_sandbox, Duration::from_secs(5))?;
 
     let root_tree = seed_sample_workspace_tree(harness.cas.as_ref()).await?;
@@ -340,18 +342,34 @@ async fn secret_env_child_probe() -> TestResult {
         "PATH leaked without allowlist: {blocked_env}"
     );
 
-    // 2. Allowlisted DVALIN_SECRET_TEST_VAR + PATH must be forwarded accurately.
+    // 2. Operator ceiling permits DVALIN_SECRET_TEST_VAR + PATH so job request succeeds.
+    let op_temp = TempDir::new()?;
+    let operator_harness = setup_pool(
+        &op_temp,
+        2,
+        SandboxConfig::new(Duration::from_secs(10)).with_env_ceiling_allowlist(Some(vec![
+            "DVALIN_SECRET_TEST_VAR".to_owned(),
+            "PATH".to_owned(),
+        ])),
+        Duration::from_secs(2),
+    )?;
+    let op_tree = seed_sample_workspace_tree(operator_harness.cas.as_ref()).await?;
     let allowlisted_job = WorkerJob::new(
         "env-allowed",
         "//env:allowed",
         repo_id.clone(),
-        root_tree,
+        op_tree,
         vec!["/usr/bin/env".to_owned()],
     )
     .with_env_allowlist(vec!["DVALIN_SECRET_TEST_VAR".to_owned(), "PATH".to_owned()]);
-    let allowed_res = pool.execute_job(allowlisted_job).await?;
+    let allowed_res = operator_harness.pool.execute_job(allowlisted_job).await?;
     assert!(allowed_res.succeeded());
-    let allowed_env = String::from_utf8(cas.get_blob(&allowed_res.stdout_blob).await?)?;
+    let allowed_env = String::from_utf8(
+        operator_harness
+            .cas
+            .get_blob(&allowed_res.stdout_blob)
+            .await?,
+    )?;
     assert!(
         allowed_env.contains("DVALIN_SECRET_TEST_VAR=dvalin-top-secret-999"),
         "allowlisted secret env missing: {allowed_env}"
@@ -360,13 +378,14 @@ async fn secret_env_child_probe() -> TestResult {
         allowed_env.contains("PATH="),
         "allowlisted PATH missing: {allowed_env}"
     );
+    assert_no_leftover_workspaces(&operator_harness.workspaces_root)?;
 
-    // 3. Explicit extra_env overrides allowlisted host value.
+    // 3. Explicit extra_env overrides allowlisted host value when allowed by ceiling.
     let override_job = WorkerJob::new(
         "env-override",
         "//env:override",
         repo_id,
-        root_tree,
+        op_tree,
         vec!["/usr/bin/env".to_owned()],
     )
     .with_env_allowlist(vec!["DVALIN_SECRET_TEST_VAR".to_owned()])
@@ -374,9 +393,14 @@ async fn secret_env_child_probe() -> TestResult {
         "DVALIN_SECRET_TEST_VAR".to_owned(),
         "overridden-explicitly".to_owned(),
     )]));
-    let override_res = pool.execute_job(override_job).await?;
+    let override_res = operator_harness.pool.execute_job(override_job).await?;
     assert!(override_res.succeeded());
-    let override_env = String::from_utf8(cas.get_blob(&override_res.stdout_blob).await?)?;
+    let override_env = String::from_utf8(
+        operator_harness
+            .cas
+            .get_blob(&override_res.stdout_blob)
+            .await?,
+    )?;
     assert!(override_env.contains("DVALIN_SECRET_TEST_VAR=overridden-explicitly"));
 
     assert_no_leftover_workspaces(workspaces_root)?;
@@ -716,6 +740,227 @@ async fn cleanup_failure_is_recorded_in_result_and_event() -> TestResult {
     assert!(
         err_msg.contains("simulated workspace destroy failure"),
         "unexpected cleanup error: {err_msg}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn p0_3_secret_ceiling_child_probe() -> TestResult {
+    if std::env::var_os("DVALIN_P0_3_PROBE").is_none() {
+        return Ok(());
+    }
+
+    let repo_id = RepoId::parse("dvalin-p0-3")?;
+
+    // Case A: default SandboxConfig (empty operator ceiling) + job requesting secret keys.
+    let temp_a = TempDir::new()?;
+    let harness_a = setup_pool(
+        &temp_a,
+        1,
+        SandboxConfig::new(Duration::from_secs(10)),
+        Duration::from_secs(2),
+    )?;
+    let tree_a = seed_sample_workspace_tree(harness_a.cas.as_ref()).await?;
+    let rogue_job_a = WorkerJob::new(
+        "rogue-no-ceiling",
+        "//rogue:aws",
+        repo_id.clone(),
+        tree_a,
+        vec!["/usr/bin/env".to_owned()],
+    )
+    .with_env_allowlist(vec![
+        "AWS_SECRET_ACCESS_KEY".to_owned(),
+        "DVALIN_TEST_SECRET".to_owned(),
+        "PATH".to_owned(),
+    ]);
+    let res_a = harness_a.pool.execute_job(rogue_job_a).await?;
+    assert!(res_a.succeeded());
+    let env_a = String::from_utf8(harness_a.cas.get_blob(&res_a.stdout_blob).await?)?;
+    assert!(
+        !env_a.contains("AWS_SECRET_ACCESS_KEY"),
+        "AWS secret leaked without operator ceiling: {env_a}"
+    );
+    assert!(
+        !env_a.contains("DVALIN_TEST_SECRET"),
+        "DVALIN secret leaked without operator ceiling: {env_a}"
+    );
+    assert!(
+        !env_a.contains("PATH="),
+        "PATH leaked without ceiling: {env_a}"
+    );
+
+    // Case B: explicit operator ceiling (`PATH` only) blocks rogue secret allowlist + extra_env.
+    let temp_b = TempDir::new()?;
+    let harness_b = setup_pool(
+        &temp_b,
+        1,
+        SandboxConfig::new(Duration::from_secs(10))
+            .with_env_ceiling_allowlist(Some(vec!["PATH".to_owned()])),
+        Duration::from_secs(2),
+    )?;
+    let tree_b = seed_sample_workspace_tree(harness_b.cas.as_ref()).await?;
+    let rogue_job_b = WorkerJob::new(
+        "rogue-strict-ceiling",
+        "//rogue:restricted",
+        repo_id,
+        tree_b,
+        vec!["/usr/bin/env".to_owned()],
+    )
+    .with_env_allowlist(vec![
+        "AWS_SECRET_ACCESS_KEY".to_owned(),
+        "DVALIN_TEST_SECRET".to_owned(),
+        "PATH".to_owned(),
+    ])
+    .with_extra_env(BTreeMap::from([(
+        "DVALIN_TEST_SECRET".to_owned(),
+        "injected-override".to_owned(),
+    )]));
+    let res_b = harness_b.pool.execute_job(rogue_job_b).await?;
+    assert!(res_b.succeeded());
+    let env_b = String::from_utf8(harness_b.cas.get_blob(&res_b.stdout_blob).await?)?;
+    assert!(!env_b.contains("AWS_SECRET_ACCESS_KEY"));
+    assert!(!env_b.contains("DVALIN_TEST_SECRET"));
+    assert!(env_b.contains("PATH="));
+
+    Ok(())
+}
+
+#[test]
+fn p0_3_unallowlisted_job_requesting_aws_or_dvalin_secret_gets_zero_value() -> TestResult {
+    let exe = std::env::current_exe()?;
+    let output = StdCommand::new(exe)
+        .args(["--exact", "p0_3_secret_ceiling_child_probe", "--nocapture"])
+        .env("DVALIN_P0_3_PROBE", "1")
+        .env("AWS_SECRET_ACCESS_KEY", "aws-live-secret-12345")
+        .env("DVALIN_TEST_SECRET", "dvalin-live-secret-67890")
+        .output()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "p0_3_secret_ceiling_child_probe failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    assert!(
+        stdout.contains("p0_3_secret_ceiling_child_probe ... ok") && stdout.contains("1 passed"),
+        "expected child probe test to execute, got:\n{stdout}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_output_capture_archives_before_destroy_and_skips_dirty_cleanup() -> TestResult {
+    let temp = TempDir::new()?;
+    let harness = setup_pool(
+        &temp,
+        1,
+        SandboxConfig::new(Duration::from_secs(10)),
+        Duration::from_secs(2),
+    )?;
+    let root_tree = seed_sample_workspace_tree(harness.cas.as_ref()).await?;
+    let repo_id = RepoId::parse("dvalin-capture")?;
+    let action_cache = ActionCache::new(
+        temp.path().join("action-cache"),
+        Arc::clone(&harness.cas) as Arc<dyn CasStore>,
+    )?;
+
+    let key = ActionKeyInput::new(
+        "//targets:emit",
+        dvalin_core::BlobId::hash_bytes(b"emit"),
+        "tc-1",
+        [
+            "/bin/sh",
+            "-c",
+            "mkdir -p dist && printf 'built' > dist/out.txt",
+        ],
+    )
+    .with_outputs(["dist/*.txt"])
+    .compute_key()?;
+
+    let job = WorkerJob::new(
+        "job-capture-pr",
+        "//targets:emit",
+        repo_id.clone(),
+        root_tree,
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "/bin/mkdir -p dist && printf 'built' > dist/out.txt".to_owned(),
+        ],
+    )
+    .with_output_capture(WorkerOutputCapture {
+        cache: action_cache.clone(),
+        action_key: key,
+        trust_tier: CacheTrustTier::PullRequest,
+        declared_outputs: vec!["dist/*.txt".to_owned()],
+    });
+
+    let res = harness.pool.execute_job(job).await?;
+    assert!(res.succeeded());
+    assert!(res.cached_result.is_some());
+    assert!(
+        action_cache
+            .get_for_tier(&key, CacheTrustTier::Main)
+            .await?
+            .is_none()
+    );
+    let cached = action_cache
+        .get_for_tier(&key, CacheTrustTier::PullRequest)
+        .await?
+        .ok_or("expected PR cache entry")?;
+    assert_eq!(cached.outputs.len(), 1);
+    assert_eq!(cached.outputs[0].path.as_str(), "dist/out.txt");
+
+    let hydrate_ws = temp.path().join("hydrate-captured");
+    fs::create_dir_all(&hydrate_ws)?;
+    let stats = action_cache.hydrate_artifacts(&cached, &hydrate_ws).await?;
+    assert_eq!(stats.files, 1);
+    assert_eq!(fs::read(hydrate_ws.join("dist/out.txt"))?, b"built");
+
+    // Failed cleanup must NOT publish to ActionCache.
+    let dirty_ws = Arc::new(FailingDestroyWorkspaceProvider {
+        inner: Arc::new(LocalWorkspaceProvider::new(LocalWorkspaceConfig::new(
+            temp.path().join("dirty-ws-cache"),
+            temp.path().join("dirty-ws-roots"),
+        ))),
+    });
+    let dirty_pool = WarmWorkerPool::new(
+        WorkerPoolConfig::new(1),
+        Arc::clone(&harness.cas) as Arc<dyn CasStore>,
+        dirty_ws,
+    )?;
+    let uncached_key = ActionKeyInput::new(
+        "//targets:dirty",
+        dvalin_core::BlobId::hash_bytes(b"dirty"),
+        "tc-1",
+        ["true"],
+    )
+    .compute_key()?;
+    let dirty_job = WorkerJob::new(
+        "job-dirty-cleanup",
+        "//targets:dirty",
+        repo_id,
+        root_tree,
+        vec!["/bin/echo".to_owned(), "ok".to_owned()],
+    )
+    .with_output_capture(WorkerOutputCapture {
+        cache: action_cache.clone(),
+        action_key: uncached_key,
+        trust_tier: CacheTrustTier::Main,
+        declared_outputs: Vec::new(),
+    });
+    let dirty_res = dirty_pool.execute_job(dirty_job).await?;
+    assert!(!dirty_res.workspace_cleaned);
+    assert!(dirty_res.cached_result.is_none());
+    assert!(
+        action_cache
+            .get_for_tier(&uncached_key, CacheTrustTier::Main)
+            .await?
+            .is_none()
     );
     Ok(())
 }

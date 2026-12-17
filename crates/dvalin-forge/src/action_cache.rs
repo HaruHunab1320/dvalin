@@ -19,8 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dvalin_core::{
     ACTION_DOMAIN_PREFIX, BlobId, CanonicalPath, CasStore, DvalinError, EntryKind, FileMode,
     LeafEntry, LeafKind, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, ObjectId, Tree, TreeId,
-    build_merkle_tree, validate_segment, validate_symlink_target,
+    build_merkle_tree, validate_segment, validate_symlink_chains, validate_symlink_target,
+    validate_tree_case_collisions,
 };
+use dvalin_proto::v1::ForgeTrustTier;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -191,6 +193,18 @@ impl ActionKey {
             "toolchain_hash",
         )?;
 
+        update_len_prefixed(&mut hasher, input.target_os.as_bytes(), "target_os")?;
+        update_len_prefixed(&mut hasher, input.target_arch.as_bytes(), "target_arch")?;
+        update_len_prefixed(&mut hasher, input.target_abi.as_bytes(), "target_abi")?;
+
+        let mut sorted_outputs: Vec<&str> =
+            input.declared_outputs.iter().map(String::as_str).collect();
+        sorted_outputs.sort_unstable();
+        update_u32_len(&mut hasher, sorted_outputs.len(), "declared_outputs count")?;
+        for output in sorted_outputs {
+            update_len_prefixed(&mut hasher, output.as_bytes(), "declared_output")?;
+        }
+
         update_u32_len(&mut hasher, input.command.len(), "command arg count")?;
         for arg in &input.command {
             update_len_prefixed(&mut hasher, arg.as_bytes(), "command arg")?;
@@ -252,6 +266,30 @@ impl<'de> Deserialize<'de> for ActionKey {
     }
 }
 
+/// Trust tier partitioning Action Cache reads and writes to prevent pull-request cache
+/// poisoning.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheTrustTier {
+    /// Trusted branch (`main`) cache tier (`<cache_dir>/actions/main/`).
+    #[default]
+    Main,
+    /// Untrusted pull-request cache tier (`<cache_dir>/actions/pr/` with read-only fallback to
+    /// `main/`).
+    PullRequest,
+}
+
+impl From<ForgeTrustTier> for CacheTrustTier {
+    fn from(tier: ForgeTrustTier) -> Self {
+        match tier {
+            ForgeTrustTier::Main => Self::Main,
+            ForgeTrustTier::Pr => Self::PullRequest,
+        }
+    }
+}
+
 /// Canonical inputs hashed into a deterministic [`ActionKey`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionKeyInput {
@@ -263,6 +301,14 @@ pub struct ActionKeyInput {
     pub deps: Vec<(String, ActionKey)>,
     /// Toolchain version or binary digest used by the action.
     pub toolchain_hash: String,
+    /// Target operating system identifier (defaults to `std::env::consts::OS`).
+    pub target_os: String,
+    /// Target CPU architecture identifier (defaults to `std::env::consts::ARCH`).
+    pub target_arch: String,
+    /// Target ABI/environment identifier.
+    pub target_abi: String,
+    /// Declared workspace-relative output paths or glob patterns.
+    pub declared_outputs: Vec<String>,
     /// Command executable and arguments invoked for this action.
     pub command: Vec<String>,
     /// Environment variable names permitted to affect cache keys and sandbox execution.
@@ -271,8 +317,23 @@ pub struct ActionKeyInput {
     pub env: BTreeMap<String, String>,
 }
 
+fn default_target_abi() -> String {
+    if cfg!(target_env = "gnu") {
+        "gnu".to_owned()
+    } else if cfg!(target_env = "musl") {
+        "musl".to_owned()
+    } else if cfg!(target_env = "msvc") {
+        "msvc".to_owned()
+    } else if cfg!(target_os = "macos") {
+        "macho".to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
 impl ActionKeyInput {
-    /// Constructs an [`ActionKeyInput`] with empty dependencies, allowlist, and environment.
+    /// Constructs an [`ActionKeyInput`] with host target platform metadata, empty dependencies,
+    /// empty declared outputs, empty allowlist, and empty environment.
     #[must_use]
     pub fn new(
         target_name: impl Into<String>,
@@ -285,10 +346,35 @@ impl ActionKeyInput {
             target_merkle,
             deps: Vec::new(),
             toolchain_hash: toolchain_hash.into(),
+            target_os: std::env::consts::OS.to_owned(),
+            target_arch: std::env::consts::ARCH.to_owned(),
+            target_abi: default_target_abi(),
+            declared_outputs: Vec::new(),
             command: command.into_iter().map(Into::into).collect(),
             env_allowlist: Vec::new(),
             env: BTreeMap::new(),
         }
+    }
+
+    /// Sets the target platform `(target_os, target_arch, target_abi)` tuple.
+    #[must_use]
+    pub fn with_target_platform(
+        mut self,
+        target_os: impl Into<String>,
+        target_arch: impl Into<String>,
+        target_abi: impl Into<String>,
+    ) -> Self {
+        self.target_os = target_os.into();
+        self.target_arch = target_arch.into();
+        self.target_abi = target_abi.into();
+        self
+    }
+
+    /// Sets the declared output paths or glob patterns bound into the [`ActionKey`].
+    #[must_use]
+    pub fn with_outputs(mut self, outputs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.declared_outputs = outputs.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Sets the dependency `(dep_name, dep_key)` list.
@@ -467,7 +553,8 @@ pub struct ActionCacheStats {
 
 struct ActionCacheInner {
     cache_dir: PathBuf,
-    actions_dir: PathBuf,
+    main_actions_dir: PathBuf,
+    pr_actions_dir: PathBuf,
     tmp_dir: PathBuf,
     cas: Arc<dyn CasStore>,
     stats: Mutex<ActionCacheStats>,
@@ -475,9 +562,9 @@ struct ActionCacheInner {
 
 /// Local atomic index + CAS-backed Action Cache (`M3-B1`).
 ///
-/// Stores [`ActionResult`] metadata atomically under `<cache_dir>/actions/<ab>/<cd>/<key>.json`
-/// while persisting `stdout`, `stderr`, output blobs, and canonical output [`Tree`] objects in
-/// [`CasStore`].
+/// Stores [`ActionResult`] metadata atomically under `<cache_dir>/actions/<tier>/<ab>/<cd>/<key>.json`
+/// (`main` or `pr`) while persisting `stdout`, `stderr`, output blobs, and canonical output [`Tree`]
+/// objects in [`CasStore`].
 ///
 /// # Examples
 ///
@@ -529,7 +616,8 @@ impl fmt::Debug for ActionCache {
 impl ActionCache {
     /// Initializes an [`ActionCache`] rooted at `cache_dir` backed by `cas`.
     ///
-    /// Creates `<cache_dir>/actions` and `<cache_dir>/tmp` if they do not exist.
+    /// Creates `<cache_dir>/actions/main`, `<cache_dir>/actions/pr`, and `<cache_dir>/tmp` if they
+    /// do not exist.
     ///
     /// # Errors
     ///
@@ -539,18 +627,24 @@ impl ActionCache {
         cas: Arc<dyn CasStore>,
     ) -> Result<Self, ActionCacheError> {
         let cache_dir = cache_dir.into();
-        let actions_dir = cache_dir.join("actions");
+        let main_actions_dir = cache_dir.join("actions").join("main");
+        let pr_actions_dir = cache_dir.join("actions").join("pr");
         let tmp_dir = cache_dir.join("tmp");
 
-        fs::create_dir_all(&actions_dir)
-            .map_err(|err| ActionCacheError::io("create action cache dir", &actions_dir, err))?;
+        fs::create_dir_all(&main_actions_dir).map_err(|err| {
+            ActionCacheError::io("create main action cache dir", &main_actions_dir, err)
+        })?;
+        fs::create_dir_all(&pr_actions_dir).map_err(|err| {
+            ActionCacheError::io("create pr action cache dir", &pr_actions_dir, err)
+        })?;
         fs::create_dir_all(&tmp_dir)
             .map_err(|err| ActionCacheError::io("create action cache tmp dir", &tmp_dir, err))?;
 
         Ok(Self {
             inner: Arc::new(ActionCacheInner {
                 cache_dir,
-                actions_dir,
+                main_actions_dir,
+                pr_actions_dir,
                 tmp_dir,
                 cas,
                 stats: Mutex::new(ActionCacheStats::default()),
@@ -570,12 +664,21 @@ impl ActionCache {
         &self.inner.cas
     }
 
-    /// Returns the deterministic sharded JSON index path for `key`.
+    /// Returns the deterministic sharded JSON index path for `key` under [`CacheTrustTier::Main`].
     #[must_use]
     pub fn result_path(&self, key: &ActionKey) -> PathBuf {
+        self.result_path_for_tier(key, CacheTrustTier::Main)
+    }
+
+    /// Returns the deterministic sharded JSON index path for `key` in the specified `tier`.
+    #[must_use]
+    pub fn result_path_for_tier(&self, key: &ActionKey, tier: CacheTrustTier) -> PathBuf {
         let hex = key.to_hex();
-        self.inner
-            .actions_dir
+        let tier_dir = match tier {
+            CacheTrustTier::Main => &self.inner.main_actions_dir,
+            CacheTrustTier::PullRequest => &self.inner.pr_actions_dir,
+        };
+        tier_dir
             .join(&hex[..2])
             .join(&hex[2..4])
             .join(format!("{hex}.json"))
@@ -592,11 +695,22 @@ impl ActionCache {
         *guard
     }
 
-    /// Looks up a cached [`ActionResult`] for `key`, verifying all referenced CAS objects exist.
+    /// Looks up a cached [`ActionResult`] for `key` in [`CacheTrustTier::Main`], verifying all
+    /// referenced CAS objects exist.
     ///
-    /// If the index record is absent or any referenced `stdout_blob`, `stderr_blob`,
-    /// `artifact_tree` node, or output blob is missing from [`CasStore`], increments `misses` and
-    /// gracefully returns `Ok(None)`.
+    /// # Errors
+    ///
+    /// Propagates errors from [`ActionCache::get_for_tier`].
+    pub async fn get(&self, key: &ActionKey) -> Result<Option<ActionResult>, ActionCacheError> {
+        self.get_for_tier(key, CacheTrustTier::Main).await
+    }
+
+    /// Looks up a cached [`ActionResult`] for `key` under `tier`, verifying all referenced CAS
+    /// objects exist.
+    ///
+    /// When `tier` is [`CacheTrustTier::PullRequest`], checks `<cache_dir>/actions/pr/` first and
+    /// falls back read-only to `<cache_dir>/actions/main/` on miss without promoting or mutating
+    /// `main`.
     ///
     /// # Errors
     ///
@@ -604,8 +718,33 @@ impl ActionCache {
     /// [`ActionCacheError::Serialization`] on malformed index JSON,
     /// [`ActionCacheError::InvalidInput`] if the index key mismatches or metadata is inconsistent,
     /// or [`ActionCacheError::Core`] on CAS backend storage errors.
-    pub async fn get(&self, key: &ActionKey) -> Result<Option<ActionResult>, ActionCacheError> {
-        let index_path = self.result_path(key);
+    pub async fn get_for_tier(
+        &self,
+        key: &ActionKey,
+        tier: CacheTrustTier,
+    ) -> Result<Option<ActionResult>, ActionCacheError> {
+        let lookup_tiers: &[CacheTrustTier] = match tier {
+            CacheTrustTier::Main => &[CacheTrustTier::Main],
+            CacheTrustTier::PullRequest => &[CacheTrustTier::PullRequest, CacheTrustTier::Main],
+        };
+
+        for &candidate_tier in lookup_tiers {
+            if let Some(result) = self.read_and_verify_tier(key, candidate_tier).await? {
+                self.record_hit();
+                return Ok(Some(result));
+            }
+        }
+
+        self.record_miss();
+        Ok(None)
+    }
+
+    async fn read_and_verify_tier(
+        &self,
+        key: &ActionKey,
+        tier: CacheTrustTier,
+    ) -> Result<Option<ActionResult>, ActionCacheError> {
+        let index_path = self.result_path_for_tier(key, tier);
         let raw_opt = run_blocking(move || match fs::read(&index_path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -618,7 +757,6 @@ impl ActionCache {
         .await?;
 
         let Some(raw) = raw_opt else {
-            self.record_miss();
             return Ok(None);
         };
 
@@ -631,16 +769,30 @@ impl ActionCache {
         }
 
         if !verify_result_cas_objects(&result, self.inner.cas.as_ref()).await? {
-            self.record_miss();
             return Ok(None);
         }
 
-        self.record_hit();
         Ok(Some(result))
     }
 
     /// Ingests stdio and matching declared workspace outputs into [`CasStore`], builds a
-    /// canonical output Merkle [`Tree`], and atomically persists the resulting [`ActionResult`].
+    /// canonical output Merkle [`Tree`], and atomically persists the resulting [`ActionResult`]
+    /// into [`CacheTrustTier::Main`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`ActionCache::record_for_tier`].
+    pub async fn record_execution(
+        &self,
+        record: ExecutionRecord<'_>,
+    ) -> Result<ActionResult, ActionCacheError> {
+        self.record_for_tier(record, CacheTrustTier::Main).await
+    }
+
+    /// Ingests stdio and matching declared workspace outputs into [`CasStore`], builds a
+    /// canonical output Merkle [`Tree`], and atomically persists the resulting [`ActionResult`]
+    /// strictly into `tier` (`actions/main/` for [`CacheTrustTier::Main`], or `actions/pr/` for
+    /// [`CacheTrustTier::PullRequest`]).
     ///
     /// Enforces strict workspace containment on `declared_outputs` (rejecting absolute paths,
     /// backslashes, `..` traversal segments, symlinked directory traversal, and workspace-escaping
@@ -652,7 +804,17 @@ impl ActionCache {
     /// workspace, [`ActionCacheError::InvalidGlob`] if a glob pattern is malformed,
     /// [`ActionCacheError::Io`] on filesystem errors, or [`ActionCacheError::Core`] on CAS
     /// failures.
-    pub async fn record_execution(
+    pub async fn record_for_tier(
+        &self,
+        record: ExecutionRecord<'_>,
+        tier: CacheTrustTier,
+    ) -> Result<ActionResult, ActionCacheError> {
+        let result = self.stage_execution(record).await?;
+        self.publish_result(&result, tier).await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn stage_execution(
         &self,
         record: ExecutionRecord<'_>,
     ) -> Result<ActionResult, ActionCacheError> {
@@ -705,7 +867,7 @@ impl ActionCache {
             Some(snapshot.root)
         };
 
-        let result = ActionResult {
+        Ok(ActionResult {
             key: record.key,
             exit_code: record.exit_code,
             stdout_blob,
@@ -714,14 +876,18 @@ impl ActionCache {
             outputs: archived_outputs,
             duration_ms: record.duration_ms,
             created_at_ms: record.created_at_ms.unwrap_or_else(current_epoch_ms),
-        };
+        })
+    }
 
-        let encoded = serde_json::to_vec_pretty(&result)?;
-        let final_path = self.result_path(&record.key);
+    pub(crate) async fn publish_result(
+        &self,
+        result: &ActionResult,
+        tier: CacheTrustTier,
+    ) -> Result<(), ActionCacheError> {
+        let encoded = serde_json::to_vec_pretty(result)?;
+        let final_path = self.result_path_for_tier(&result.key, tier);
         let tmp_dir = self.inner.tmp_dir.clone();
-        run_blocking(move || write_bytes_atomic(&tmp_dir, &final_path, &encoded)).await?;
-
-        Ok(result)
+        run_blocking(move || write_bytes_atomic(&tmp_dir, &final_path, &encoded)).await
     }
 
     /// Hydrates all output artifacts referenced by `result.artifact_tree` from [`CasStore`] into
@@ -752,6 +918,7 @@ impl ActionCache {
         };
 
         let leaves = collect_hydration_leaves(root_tree, self.inner.cas.as_ref()).await?;
+        validate_hydrated_tree_invariants(&leaves)?;
         let ws_root = workspace_root.to_path_buf();
         let tmp_dir = self.inner.tmp_dir.clone();
 
@@ -1336,6 +1503,45 @@ struct HydratedLeaf {
     path: CanonicalPath,
     mode: FileMode,
     bytes: Vec<u8>,
+}
+
+fn validate_hydrated_tree_invariants(leaves: &[HydratedLeaf]) -> Result<(), ActionCacheError> {
+    let mut all_paths = BTreeSet::new();
+    let mut symlinks = Vec::new();
+
+    for leaf in leaves {
+        all_paths.insert(leaf.path.clone());
+        let mut parent = leaf.path.parent();
+        while let Some(dir) = parent {
+            parent = dir.parent();
+            all_paths.insert(dir);
+        }
+        if leaf.mode == FileMode::Symlink {
+            let target_str = std::str::from_utf8(&leaf.bytes).map_err(|err| {
+                ActionCacheError::PathTraversal {
+                    path: leaf.path.to_string(),
+                    reason: format!("symlink target is not valid UTF-8: {err}"),
+                }
+            })?;
+            symlinks.push((&leaf.path, target_str));
+        }
+    }
+
+    validate_tree_case_collisions(all_paths.iter()).map_err(|err| match err {
+        DvalinError::InvalidPath { path, reason } => {
+            ActionCacheError::PathTraversal { path, reason }
+        }
+        other => ActionCacheError::Core(other),
+    })?;
+
+    validate_symlink_chains(symlinks).map_err(|err| match err {
+        DvalinError::InvalidPath { path, reason } => {
+            ActionCacheError::PathTraversal { path, reason }
+        }
+        other => ActionCacheError::Core(other),
+    })?;
+
+    Ok(())
 }
 
 async fn collect_hydration_leaves(

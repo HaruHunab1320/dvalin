@@ -13,7 +13,7 @@ use dvalin_core::{
 };
 use dvalin_forge::action_cache::{
     ActionCache, ActionCacheError, ActionCacheStats, ActionKey, ActionKeyInput, ActionResult,
-    ExecutionRecord, HydrationStats,
+    CacheTrustTier, ExecutionRecord, HydrationStats,
 };
 use dvalin_workspace::{CowBackendPreference, LocalWorkspaceConfig, LocalWorkspaceProvider};
 use tempfile::TempDir;
@@ -809,4 +809,281 @@ fn action_key_rejects_malformed_hex_and_slice() {
     assert!(ActionKey::from_hex(&"z".repeat(64)).is_err());
     assert!(ActionKey::try_from_slice(&[0u8; 31]).is_err());
     assert!(ActionKey::try_from_slice(&[0u8; 32]).is_ok());
+}
+
+#[test]
+fn action_key_sensitive_to_target_platform_and_declared_outputs() -> TestResult {
+    let base = sample_key_input().with_outputs(["target/out.bin"]);
+    let base_key = base.compute_key()?;
+
+    let diff_os = base
+        .clone()
+        .with_target_platform("freebsd", std::env::consts::ARCH, "gnu");
+    assert_ne!(diff_os.compute_key()?, base_key);
+
+    let diff_arch = base
+        .clone()
+        .with_target_platform(std::env::consts::OS, "riscv64", "gnu");
+    assert_ne!(diff_arch.compute_key()?, base_key);
+
+    let diff_abi = base.clone().with_target_platform(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        "customabi",
+    );
+    assert_ne!(diff_abi.compute_key()?, base_key);
+
+    let diff_outputs = sample_key_input().with_outputs(["target/other.bin"]);
+    assert_ne!(diff_outputs.compute_key()?, base_key);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn trust_tier_isolates_pr_writes_from_main_with_readonly_main_fallback() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+        tmp.path().join("cas"),
+    ))?);
+    let cache_dir = tmp.path().join("action-cache");
+    let cache = ActionCache::new(&cache_dir, Arc::clone(&cas) as Arc<dyn CasStore>)?;
+
+    let pr_ws = tmp.path().join("ws-pr");
+    fs::create_dir_all(pr_ws.join("out"))?;
+    fs::write(pr_ws.join("out/pr.txt"), b"untrusted-pr-output")?;
+
+    let main_ws = tmp.path().join("ws-main");
+    fs::create_dir_all(main_ws.join("out"))?;
+    fs::write(main_ws.join("out/main.txt"), b"trusted-main-output")?;
+
+    let pr_key = ActionKeyInput::new(
+        "//pkg:pr-only",
+        BlobId::hash_bytes(b"pr-src"),
+        "tc-1",
+        ["build-pr"],
+    )
+    .with_outputs(["out/*.txt"])
+    .compute_key()?;
+
+    let main_key = ActionKeyInput::new(
+        "//pkg:main-shared",
+        BlobId::hash_bytes(b"main-src"),
+        "tc-1",
+        ["build-main"],
+    )
+    .with_outputs(["out/*.txt"])
+    .compute_key()?;
+
+    let pr_res = cache
+        .record_for_tier(
+            ExecutionRecord::new(
+                pr_key,
+                0,
+                b"pr-stdout",
+                b"",
+                &pr_ws,
+                &["out/*.txt".to_owned()],
+                12,
+            ),
+            CacheTrustTier::PullRequest,
+        )
+        .await?;
+    assert_eq!(pr_res.outputs.len(), 1);
+
+    // PR write must live strictly under actions/pr/, invisible to Main readers.
+    assert!(
+        cache
+            .get_for_tier(&pr_key, CacheTrustTier::PullRequest)
+            .await?
+            .is_some()
+    );
+    assert!(
+        cache
+            .get_for_tier(&pr_key, CacheTrustTier::Main)
+            .await?
+            .is_none()
+    );
+    assert!(
+        cache_dir
+            .join("actions/pr")
+            .join(&pr_key.to_hex()[..2])
+            .join(&pr_key.to_hex()[2..4])
+            .join(format!("{}.json", pr_key.to_hex()))
+            .is_file()
+    );
+    assert!(
+        !cache_dir
+            .join("actions/main")
+            .join(&pr_key.to_hex()[..2])
+            .join(&pr_key.to_hex()[2..4])
+            .join(format!("{}.json", pr_key.to_hex()))
+            .exists()
+    );
+
+    // Main write lives under actions/main/ and is readable read-only by PR lookups.
+    let _ = cache
+        .record_for_tier(
+            ExecutionRecord::new(
+                main_key,
+                0,
+                b"main-stdout",
+                b"",
+                &main_ws,
+                &["out/*.txt".to_owned()],
+                15,
+            ),
+            CacheTrustTier::Main,
+        )
+        .await?;
+    assert!(
+        cache
+            .get_for_tier(&main_key, CacheTrustTier::Main)
+            .await?
+            .is_some()
+    );
+    let pr_fallback_hit = cache
+        .get_for_tier(&main_key, CacheTrustTier::PullRequest)
+        .await?
+        .ok_or("PR lookup should fall back read-only to Main")?;
+    assert_eq!(pr_fallback_hit.key, main_key);
+    assert!(
+        !cache_dir
+            .join("actions/pr")
+            .join(&main_key.to_hex()[..2])
+            .join(&main_key.to_hex()[2..4])
+            .join(format!("{}.json", main_key.to_hex()))
+            .exists()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn hydrate_rejects_case_collisions_before_writing() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+        tmp.path().join("cas"),
+    ))?);
+    let cache = ActionCache::new(
+        tmp.path().join("action-cache"),
+        Arc::clone(&cas) as Arc<dyn CasStore>,
+    )?;
+    let empty_blob = cas.put_blob(b"").await?;
+
+    let key_collide = ActionKeyInput::new(
+        "//pkg:collide",
+        BlobId::hash_bytes(b"collide"),
+        "tc-1",
+        ["gen"],
+    )
+    .compute_key()?;
+    let file_a = cas.put_blob(b"upper").await?;
+    let file_b = cas.put_blob(b"lower").await?;
+    let mut collide_tree = Tree::new();
+    collide_tree.insert(TreeEntry::new(
+        "Foo.txt",
+        EntryKind::Blob {
+            id: file_a,
+            size: 5,
+        },
+        FileMode::Regular,
+    )?)?;
+    collide_tree.insert(TreeEntry::new(
+        "foo.txt",
+        EntryKind::Blob {
+            id: file_b,
+            size: 5,
+        },
+        FileMode::Regular,
+    )?)?;
+    let collide_tree_id = cas.put_tree(&collide_tree).await?;
+    let collide_result = ActionResult {
+        key: key_collide,
+        exit_code: 0,
+        stdout_blob: empty_blob,
+        stderr_blob: empty_blob,
+        artifact_tree: Some(collide_tree_id),
+        outputs: Vec::new(),
+        duration_ms: 0,
+        created_at_ms: 0,
+    };
+    let ws_collide = tmp.path().join("ws-collide");
+    fs::create_dir_all(&ws_collide)?;
+    let err = cache
+        .hydrate_artifacts(&collide_result, &ws_collide)
+        .await
+        .err()
+        .ok_or("expected case-collision rejection")?;
+    assert!(
+        matches!(err, ActionCacheError::PathTraversal { .. }),
+        "unexpected err: {err}"
+    );
+    assert!(fs::read_dir(&ws_collide)?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn hydrate_rejects_symlink_chains_before_writing() -> TestResult {
+    let tmp = TempDir::new()?;
+    let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
+        tmp.path().join("cas"),
+    ))?);
+    let cache = ActionCache::new(
+        tmp.path().join("action-cache"),
+        Arc::clone(&cas) as Arc<dyn CasStore>,
+    )?;
+    let empty_blob = cas.put_blob(b"").await?;
+
+    let key_chain =
+        ActionKeyInput::new("//pkg:chain", BlobId::hash_bytes(b"chain"), "tc-1", ["gen"])
+            .compute_key()?;
+    let marker_blob = cas.put_blob(b"clean-file").await?;
+    let to_b = cas.put_blob(b"link_b").await?;
+    let to_a = cas.put_blob(b"link_a").await?;
+
+    let mut root = Tree::new();
+    root.insert(TreeEntry::new(
+        "aaa_marker.txt",
+        EntryKind::Blob {
+            id: marker_blob,
+            size: 10,
+        },
+        FileMode::Regular,
+    )?)?;
+    root.insert(TreeEntry::new(
+        "link_a",
+        EntryKind::Symlink { target: to_b },
+        FileMode::Symlink,
+    )?)?;
+    root.insert(TreeEntry::new(
+        "link_b",
+        EntryKind::Symlink { target: to_a },
+        FileMode::Symlink,
+    )?)?;
+    let root_id = cas.put_tree(&root).await?;
+    let chain_result = ActionResult {
+        key: key_chain,
+        exit_code: 0,
+        stdout_blob: empty_blob,
+        stderr_blob: empty_blob,
+        artifact_tree: Some(root_id),
+        outputs: Vec::new(),
+        duration_ms: 0,
+        created_at_ms: 0,
+    };
+
+    let ws_chain = tmp.path().join("ws-chain");
+    fs::create_dir_all(&ws_chain)?;
+    let chain_err = cache
+        .hydrate_artifacts(&chain_result, &ws_chain)
+        .await
+        .err()
+        .ok_or("expected symlink chain cycle rejection")?;
+    assert!(
+        matches!(chain_err, ActionCacheError::PathTraversal { .. }),
+        "unexpected err: {chain_err}"
+    );
+    // Rejecting before materialization means even `aaa_marker.txt` was never written.
+    assert!(fs::read_dir(&ws_chain)?.next().is_none());
+    Ok(())
 }

@@ -22,14 +22,20 @@ use dvalin_core::{
 use dvalin_forge::hooks::{
     ConflictFileDiff, ConflictHookPayload, ConflictHookResponse, ConflictResolutionDecision,
     FailureTriageHookPayload, FailureTriageHookResponse, FallbackDisposition, HOOK_SCHEMA_VERSION,
-    HookDispatcher, HookOutcome, HookPolicy, HookTransport, PAYLOAD_FILE_ENV_VAR,
-    ProposedFilePatch, TriageDisposition,
+    HookDispatcher, HookError, HookOutcome, HookPolicy, HookTransport, MAX_HOOK_RESPONSE_BYTES,
+    MAX_HOOK_RETRIES, PAYLOAD_FILE_ENV_VAR, ProposedFilePatch, TriageDisposition,
 };
 use dvalin_forge::sandbox::CancelController;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+fn local_webhook_policy(timeout: Duration) -> HookPolicy {
+    HookPolicy::new(timeout)
+        .with_allow_insecure_http(true)
+        .with_allow_private_ips(true)
+}
 
 fn sample_conflict_payload(
     working_dir: Option<&Path>,
@@ -89,9 +95,7 @@ async fn spawn_webhook_server(
 async fn cli_conflict_hook_resolves_patch_isolates_env_and_cleans_payload_file() -> TestResult {
     let temp = TempDir::new()?;
     let repo_dir = temp.path().join("repo");
-    let record_dir = temp.path().join("record");
     fs::create_dir_all(&repo_dir)?;
-    fs::create_dir_all(&record_dir)?;
 
     let repo = RepoId::parse("dvalin-hooks-test")?;
     let conflicted = CanonicalPath::parse("crates/demo/src/lib.rs")?;
@@ -102,37 +106,29 @@ async fn cli_conflict_hook_resolves_patch_isolates_env_and_cleans_payload_file()
     );
     let payload = sample_conflict_payload(Some(&repo_dir), scope)?;
 
-    let payload_path_out = record_dir.join("payload_path.txt");
-    let payload_copy_out = record_dir.join("payload_copy.json");
-    let arg_out = record_dir.join("arg1.txt");
-    let env_out = record_dir.join("env.txt");
-    let pwd_out = record_dir.join("pwd.txt");
+    let expected_cs = payload.changeset_id.to_string();
 
+    // Run purely inside the isolated ephemeral working dir without referencing `{payload_file}`
+    // in `args`, passing captured facts back through JSON `metadata`.
     let script = format!(
         "set -eu\n\
-         printf '%s' \"${PAYLOAD_FILE_ENV_VAR}\" > '{}'\n\
-         /bin/cat \"${PAYLOAD_FILE_ENV_VAR}\" > '{}'\n\
-         printf '%s' \"$1\" > '{}'\n\
-         /usr/bin/env > '{}'\n\
-         pwd > '{}'\n\
-         /bin/cat <<'JSON'\n\
-{{\"schema_version\":1,\"decision\":{{\"kind\":\"propose_patches\",\"patches\":[{{\"path\":\"crates/demo/src/lib.rs\",\"new_content\":\"pub fn merged() -> u32 {{ 42 }}\\n\"}}],\"summary\":\"combined both branches\"}},\"metadata\":{{\"runner\":\"mock-sh\"}}}}\n\
-JSON\n",
-        payload_path_out.display(),
-        payload_copy_out.display(),
-        arg_out.display(),
-        env_out.display(),
-        pwd_out.display(),
+         payload_path=\"${PAYLOAD_FILE_ENV_VAR}\"\n\
+         has_cs=false\n\
+         while IFS= read -r line || [ -n \"$line\" ]; do\n\
+           case \"$line\" in *{expected_cs}*) has_cs=true ;; esac\n\
+         done < \"$payload_path\"\n\
+         /usr/bin/env > .env.tmp\n\
+         env_flat=\"\"\n\
+         while IFS= read -r line || [ -n \"$line\" ]; do\n\
+           env_flat=\"${{env_flat}}${{line}}|\"\n\
+         done < .env.tmp\n\
+         cwd=\"$(pwd)\"\n\
+         printf '{{\"schema_version\":1,\"decision\":{{\"kind\":\"propose_patches\",\"patches\":[{{\"path\":\"crates/demo/src/lib.rs\",\"new_content\":\"pub fn merged() -> u32 {{ 42 }}\\\\n\"}}],\"summary\":\"combined both branches\"}},\"metadata\":{{\"runner\":\"mock-sh\",\"payload_path\":\"%s\",\"cwd\":\"%s\",\"has_cs\":\"%s\",\"env\":\"%s\"}}}}\\n' \"$payload_path\" \"$cwd\" \"$has_cs\" \"$env_flat\"\n"
     );
 
     let transport = HookTransport::CliSubprocess {
         program: "/bin/sh".to_owned(),
-        args: vec![
-            "-c".to_owned(),
-            script,
-            "mock-agent-hook".to_owned(),
-            "{payload_file}".to_owned(),
-        ],
+        args: vec!["-c".to_owned(), script, "mock-agent-hook".to_owned()],
         env_allowlist: Vec::new(),
         extra_env: BTreeMap::from([("EXPLICIT_AGENT_VAR".to_owned(), "isolated-ok".to_owned())]),
     };
@@ -150,13 +146,9 @@ JSON\n",
     };
     assert_eq!(attempts, 1);
     assert_eq!(response.schema_version, HOOK_SCHEMA_VERSION);
-    assert_eq!(
-        response.metadata,
-        Some(BTreeMap::from([(
-            "runner".to_owned(),
-            "mock-sh".to_owned()
-        )]))
-    );
+    let meta = response.metadata.ok_or("expected metadata map")?;
+    assert_eq!(meta.get("runner").map(String::as_str), Some("mock-sh"));
+    assert_eq!(meta.get("has_cs").map(String::as_str), Some("true"));
     assert_eq!(
         response.decision,
         ConflictResolutionDecision::ProposePatches {
@@ -168,31 +160,28 @@ JSON\n",
         }
     );
 
-    let recorded_payload_path = fs::read_to_string(&payload_path_out)?;
-    let recorded_arg1 = fs::read_to_string(&arg_out)?;
+    let recorded_payload_path = meta
+        .get("payload_path")
+        .ok_or("missing payload_path metadata")?;
+    let recorded_pwd = meta.get("cwd").ok_or("missing cwd metadata")?;
+    let child_env = meta.get("env").ok_or("missing env metadata")?;
+
     assert_ne!(recorded_payload_path, "");
-    assert_eq!(recorded_payload_path, recorded_arg1);
     assert!(
-        !Path::new(&recorded_payload_path).exists(),
+        !Path::new(recorded_payload_path).exists(),
         "temporary payload file `{recorded_payload_path}` was not cleaned up"
     );
+    assert!(
+        !Path::new(recorded_pwd).exists(),
+        "ephemeral working dir `{recorded_pwd}` was not cleaned up"
+    );
+    assert_ne!(Path::new(recorded_pwd), repo_dir.as_path());
 
-    let recorded_payload: ConflictHookPayload =
-        serde_json::from_str(&fs::read_to_string(&payload_copy_out)?)?;
-    assert_eq!(recorded_payload, payload);
-
-    let child_env = fs::read_to_string(&env_out)?;
     assert!(child_env.contains("EXPLICIT_AGENT_VAR=isolated-ok"));
     assert!(child_env.contains(&format!("{PAYLOAD_FILE_ENV_VAR}={recorded_payload_path}")));
     assert!(!child_env.contains("HOME="));
     assert!(!child_env.contains("USER="));
     assert!(!child_env.contains("PATH="));
-
-    let child_pwd = fs::read_to_string(&pwd_out)?;
-    assert_eq!(
-        fs::canonicalize(child_pwd.trim())?,
-        fs::canonicalize(&repo_dir)?
-    );
     Ok(())
 }
 
@@ -205,7 +194,6 @@ async fn cli_secret_env_child_probe() -> TestResult {
     }
 
     let temp = TempDir::new()?;
-    let env_out = temp.path().join("child_env.txt");
     let repo = RepoId::parse("dvalin-hooks-test")?;
     let conflicted = CanonicalPath::parse("crates/demo/src/lib.rs")?;
     let scope = CapabilityScope::new(
@@ -215,22 +203,25 @@ async fn cli_secret_env_child_probe() -> TestResult {
     );
     let payload = sample_conflict_payload(Some(temp.path()), scope)?;
 
-    let script = format!(
-        "/usr/bin/env > '{}'\n\
-         /bin/cat <<'JSON'\n\
-{{\"schema_version\":1,\"decision\":{{\"kind\":\"propose_patches\",\"patches\":[{{\"path\":\"crates/demo/src/lib.rs\",\"new_content\":\"ok\\n\"}}],\"summary\":\"ok\"}}}}\n\
-JSON\n",
-        env_out.display(),
-    );
+    let script = "\
+        /usr/bin/env > .env.tmp\n\
+        env_flat=\"\"\n\
+        while IFS= read -r line || [ -n \"$line\" ]; do env_flat=\"${env_flat}${line}|\"; done < .env.tmp\n\
+        printf '{\"schema_version\":1,\"decision\":{\"kind\":\"propose_patches\",\"patches\":[{\"path\":\"crates/demo/src/lib.rs\",\"new_content\":\"ok\\\\n\"}],\"summary\":\"ok\"},\"metadata\":{\"env\":\"%s\"}}\n' \"$env_flat\"\n";
 
     let dispatcher = HookDispatcher::new(
-        HookTransport::cli("/bin/sh", vec!["-c".to_owned(), script]),
+        HookTransport::cli("/bin/sh", vec!["-c".to_owned(), script.to_owned()]),
         HookPolicy::new(Duration::from_secs(5)).with_max_retries(0),
     )?;
     let outcome = dispatcher.dispatch_conflict_hook(&payload).await?;
-    assert!(outcome.is_resolved());
+    let HookOutcome::Resolved { response, .. } = outcome else {
+        return Err(format!("expected resolved outcome, got {outcome:?}").into());
+    };
 
-    let captured_env = fs::read_to_string(&env_out)?;
+    let captured_env = response
+        .metadata
+        .and_then(|m| m.get("env").cloned())
+        .ok_or("missing env metadata")?;
     assert!(
         !captured_env.contains("DVALIN_HOOK_TEST_SECRET"),
         "secret host env leaked into CLI hook subprocess: {captured_env}"
@@ -495,7 +486,7 @@ async fn webhook_triage_retries_503_then_succeeds_with_retry_target() -> TestRes
         headers: BTreeMap::from([("x-hook-trace".to_owned(), "trace-42".to_owned())]),
         max_response_bytes: 64 * 1024,
     };
-    let policy = HookPolicy::new(Duration::from_secs(5))
+    let policy = local_webhook_policy(Duration::from_secs(5))
         .with_max_retries(2)
         .with_retry_backoff(Duration::from_millis(15));
     let dispatcher = HookDispatcher::new(transport, policy)?;
@@ -572,7 +563,7 @@ async fn webhook_4xx_retries_only_when_explicitly_configured() -> TestResult {
     let (url_400, srv_400) = spawn_webhook_server(app_400).await?;
     let disp_400 = HookDispatcher::new(
         HookTransport::webhook(url_400),
-        HookPolicy::new(Duration::from_secs(5))
+        local_webhook_policy(Duration::from_secs(5))
             .with_max_retries(3)
             .with_retry_backoff(Duration::from_millis(5)),
     )?;
@@ -612,7 +603,7 @@ async fn webhook_4xx_retries_only_when_explicitly_configured() -> TestResult {
     let (url_429, srv_429) = spawn_webhook_server(app_429).await?;
     let disp_429 = HookDispatcher::new(
         HookTransport::webhook(url_429),
-        HookPolicy::new(Duration::from_secs(5))
+        local_webhook_policy(Duration::from_secs(5))
             .with_max_retries(2)
             .with_retry_backoff(Duration::from_millis(5))
             .with_retryable_http_statuses(vec![429]),
@@ -647,7 +638,7 @@ async fn webhook_invalid_json_and_oversized_responses_fall_back_safely() -> Test
     let (url_bad_json, srv_bad_json) = spawn_webhook_server(app_bad_json).await?;
     let disp_bad_json = HookDispatcher::new(
         HookTransport::webhook(url_bad_json),
-        HookPolicy::new(Duration::from_secs(5)).with_max_retries(2),
+        local_webhook_policy(Duration::from_secs(5)).with_max_retries(2),
     )?;
     let out_bad_json = disp_bad_json.dispatch_triage_hook(&payload).await?;
     srv_bad_json.abort();
@@ -677,7 +668,7 @@ async fn webhook_invalid_json_and_oversized_responses_fall_back_safely() -> Test
             headers: BTreeMap::new(),
             max_response_bytes: 128,
         },
-        HookPolicy::new(Duration::from_secs(5)).with_max_retries(1),
+        local_webhook_policy(Duration::from_secs(5)).with_max_retries(1),
     )?;
     let out_large = disp_large.dispatch_triage_hook(&payload).await?;
     srv_large.abort();
@@ -715,7 +706,7 @@ async fn triage_capability_violations_downgrade_to_fallback_disposition() -> Tes
     let ro_triage_payload = sample_triage_payload(ro_scope)?;
     let triage_dispatcher = HookDispatcher::new(
         HookTransport::webhook(url_triage.clone()),
-        HookPolicy::new(Duration::from_secs(5)).with_max_retries(2),
+        local_webhook_policy(Duration::from_secs(5)).with_max_retries(2),
     )?;
     let ro_outcome = triage_dispatcher
         .dispatch_triage_hook(&ro_triage_payload)
@@ -780,7 +771,7 @@ async fn conflict_capability_and_traversal_violations_downgrade_to_fallback() ->
     let conflict_payload = sample_conflict_payload(None, dir_write_scope)?;
     let strict_conflict_disp = HookDispatcher::new(
         HookTransport::webhook(url_conflict),
-        HookPolicy::new(Duration::from_secs(5)).with_strict_capability_check(true),
+        local_webhook_policy(Duration::from_secs(5)).with_strict_capability_check(true),
     )?;
     let conflict_outcome = strict_conflict_disp
         .dispatch_conflict_hook(&conflict_payload)
@@ -812,7 +803,7 @@ async fn conflict_capability_and_traversal_violations_downgrade_to_fallback() ->
     let admin_conflict = sample_conflict_payload(None, admin_scope)?;
     let trav_disp = HookDispatcher::new(
         HookTransport::webhook(url_trav),
-        HookPolicy::new(Duration::from_secs(5)).with_max_retries(0),
+        local_webhook_policy(Duration::from_secs(5)).with_max_retries(0),
     )?;
     let trav_outcome = trav_disp.dispatch_conflict_hook(&admin_conflict).await?;
     srv_trav.abort();
@@ -844,7 +835,7 @@ async fn webhook_timeout_aborts_http_and_returns_fallback() -> TestResult {
 
     let dispatcher = HookDispatcher::new(
         HookTransport::webhook(url),
-        HookPolicy::new(Duration::from_millis(80))
+        local_webhook_policy(Duration::from_millis(80))
             .with_max_retries(0)
             .with_fallback_disposition(FallbackDisposition::Revert),
     )?;
@@ -869,5 +860,151 @@ async fn webhook_timeout_aborts_http_and_returns_fallback() -> TestResult {
     assert_eq!(disposition, FallbackDisposition::Revert);
     assert_eq!(attempts, 1);
     assert!(reason.contains("timed out"), "unexpected reason: {reason}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn p0_7_default_policy_blocks_ssrf_and_redirects() -> TestResult {
+    for url in [
+        "http://hooks.example.com/hook",
+        "https://127.0.0.1:8443/hook",
+        "https://10.0.0.5/hook",
+        "https://172.16.0.1/hook",
+        "https://192.168.1.1/hook",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:169.254.169.254]/hook",
+        "https://[fc00::1]/hook",
+        "https://[fe80::1]/hook",
+        "https://localhost/hook",
+    ] {
+        assert!(
+            matches!(
+                HookDispatcher::new(HookTransport::webhook(url), HookPolicy::default()),
+                Err(HookError::InvalidConfig(_))
+            ),
+            "expected SSRF rejection for {url}"
+        );
+    }
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&target_hits);
+    let private_target_app = Router::new().route(
+        "/secret-metadata",
+        post(move || {
+            let h = Arc::clone(&hits_clone);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    r#"{"schema_version":1,"disposition":{"kind":"escalate","reason":"hijacked"}}"#,
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target_addr = listener.local_addr()?;
+    let target_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, private_target_app).await;
+    });
+
+    let redirect_location = format!("http://{target_addr}/secret-metadata");
+    let redirect_app = Router::new().route(
+        "/hook",
+        post(move || {
+            let loc = redirect_location.clone();
+            async move {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, loc)],
+                    "REDIRECT_INTERNAL_SECRET_BODY",
+                )
+            }
+        }),
+    );
+    let (redir_url, redir_srv) = spawn_webhook_server(redirect_app).await?;
+
+    let repo = RepoId::parse("dvalin-p0-7")?;
+    let scope = CapabilityScope::new(repo, Vec::new(), BTreeSet::from([Permission::Read]));
+    let payload = sample_triage_payload(scope)?;
+
+    let redir_disp = HookDispatcher::new(
+        HookTransport::webhook(redir_url),
+        local_webhook_policy(Duration::from_secs(5)).with_max_retries(0),
+    )?;
+    let redir_outcome = redir_disp.dispatch_triage_hook(&payload).await?;
+    redir_srv.abort();
+    target_srv.abort();
+
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    let HookOutcome::Fallback {
+        disposition,
+        reason,
+        ..
+    } = redir_outcome
+    else {
+        return Err("expected Fallback when webhook returns 302 redirect".into());
+    };
+    assert_eq!(disposition, FallbackDisposition::Escalate);
+    assert!(reason.contains("302"));
+    assert!(!reason.contains("REDIRECT_INTERNAL_SECRET_BODY"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn p0_7_redacts_http_errors_caps_policy_and_blocks_payload_arg() -> TestResult {
+    assert!(matches!(
+        HookDispatcher::new(
+            HookTransport::cli("/bin/true", Vec::new()),
+            HookPolicy::default().with_max_retries(MAX_HOOK_RETRIES + 1),
+        ),
+        Err(HookError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        HookDispatcher::new(
+            HookTransport::cli("/bin/true", Vec::new()),
+            HookPolicy::default().with_max_response_bytes(MAX_HOOK_RESPONSE_BYTES + 1),
+        ),
+        Err(HookError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        HookDispatcher::new(
+            HookTransport::cli("/bin/echo", vec!["--payload={payload_file}".to_owned()]),
+            HookPolicy::default(),
+        ),
+        Err(HookError::InvalidConfig(_))
+    ));
+
+    let err_app = Router::new().route(
+        "/hook",
+        post(|| async {
+            (
+                StatusCode::BAD_GATEWAY,
+                "UPSTREAM_DB_PASSWORD=topsecret_leak_do_not_expose",
+            )
+        }),
+    );
+    let (err_url, err_srv) = spawn_webhook_server(err_app).await?;
+    let repo = RepoId::parse("dvalin-p0-7-err")?;
+    let scope = CapabilityScope::new(repo, Vec::new(), BTreeSet::from([Permission::Read]));
+    let payload = sample_triage_payload(scope)?;
+    let err_disp = HookDispatcher::new(
+        HookTransport::webhook(err_url),
+        local_webhook_policy(Duration::from_secs(5)).with_max_retries(0),
+    )?;
+    let err_outcome = err_disp.dispatch_triage_hook(&payload).await?;
+    err_srv.abort();
+
+    let HookOutcome::Fallback {
+        reason: err_reason, ..
+    } = err_outcome
+    else {
+        return Err("expected Fallback on 502 error".into());
+    };
+    assert!(err_reason.contains("502"));
+    assert!(!err_reason.contains("UPSTREAM_DB_PASSWORD"));
+    assert!(!err_reason.contains("topsecret_leak_do_not_expose"));
+
     Ok(())
 }

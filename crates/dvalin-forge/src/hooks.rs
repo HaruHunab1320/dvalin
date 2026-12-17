@@ -5,14 +5,16 @@
 //! payloads and transport them over either:
 //!
 //! - [`HookTransport::CliSubprocess`]: executed inside [`SandboxRunner`] with `env_clear()`
-//!   isolation. Because [`SandboxRunner`] binds child `stdin` to null (`Stdio::null()`), the
-//!   JSON payload is written to an ephemeral `0600` file whose path is exposed via
-//!   [`PAYLOAD_FILE_ENV_VAR`] (`DVALIN_HOOK_PAYLOAD_FILE`) and substituted for
-//!   [`PAYLOAD_FILE_ARG_PLACEHOLDER`] (`{payload_file}`) in `args`. An RAII guard removes the
-//!   temporary file immediately after the attempt finishes.
-//! - [`HookTransport::HttpWebhook`]: delivered over `HTTP`/`HTTPS` using `reqwest` with bounded
-//!   streaming response reads, explicit request timeouts, optional `Bearer` authorization, and
-//!   bounded retries for transient `5xx`/transport failures.
+//!   isolation inside a fresh `0700` ephemeral working directory. Because [`SandboxRunner`]
+//!   binds child `stdin` to null (`Stdio::null()`), the JSON payload is written to an ephemeral
+//!   `0600` file whose path is exposed strictly via [`PAYLOAD_FILE_ENV_VAR`]
+//!   (`DVALIN_HOOK_PAYLOAD_FILE`). An RAII guard removes the temporary file and isolated directory
+//!   immediately after the attempt finishes.
+//! - [`HookTransport::HttpWebhook`]: delivered over `HTTPS` (or `HTTP` when explicitly permitted
+//!   via [`HookPolicy::allow_insecure_http`]) using `reqwest` (`rustls`, redirects disabled, no
+//!   proxies) with SSRF IP validation and DNS pinning, bounded streaming response reads, redacted
+//!   HTTP error bodies, explicit request timeouts, optional `Bearer` authorization, and bounded
+//!   retries for transient `5xx`/transport failures.
 //!
 //! Every proposed file patch is validated against [`CanonicalPath`] and the payload's
 //! least-privilege [`CapabilityScope`] before acceptance; capability violations, malformed JSON,
@@ -22,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -58,6 +61,12 @@ pub const DEFAULT_HOOK_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Default maximum hook response payload size in bytes (`1 MiB`).
 pub const DEFAULT_MAX_HOOK_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum permitted retry attempts in [`HookPolicy::max_retries`].
+pub const MAX_HOOK_RETRIES: u32 = 5;
+
+/// Maximum permitted hook response size in bytes (`4 MiB`).
+pub const MAX_HOOK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_DIAGNOSTIC_EXCERPT_BYTES: usize = 4096;
 const MAX_BACKOFF_SHIFT: u32 = 6;
@@ -97,15 +106,13 @@ pub enum HookError {
     #[error("hook sandbox execution error: {0}")]
     Sandbox(#[from] WorkerError),
 
-    /// HTTP webhook returned a non-success status code.
-    #[error("hook HTTP endpoint returned status {status}: {body_excerpt}")]
+    /// HTTP webhook returned a non-success status code (response body redacted).
+    #[error("hook HTTP endpoint returned status {status}")]
     HttpStatus {
         /// HTTP status code returned by the webhook endpoint.
         status: u16,
         /// Whether this status code is eligible for bounded retries.
         retryable: bool,
-        /// Bounded UTF-8 lossy excerpt of the HTTP error response body.
-        body_excerpt: String,
     },
 
     /// Hook response exceeded the configured byte limit.
@@ -567,14 +574,14 @@ impl FailureTriageHookResponse {
 pub enum HookTransport {
     /// Executes a local CLI command inside [`SandboxRunner`] (`env_clear()` + `Stdin::null()`).
     ///
-    /// The JSON payload is written to a private `0600` temporary file passed via
-    /// [`PAYLOAD_FILE_ENV_VAR`] (`DVALIN_HOOK_PAYLOAD_FILE`) and substituted for any
-    /// `{payload_file}` placeholder in `args`. An RAII guard deletes the temporary file when the
-    /// attempt completes.
+    /// The JSON payload is written to a private `0600` temporary file inside an isolated `0700`
+    /// ephemeral working directory and exposed strictly via [`PAYLOAD_FILE_ENV_VAR`]
+    /// (`DVALIN_HOOK_PAYLOAD_FILE`). Using [`PAYLOAD_FILE_ARG_PLACEHOLDER`] in `args` is
+    /// rejected. An RAII guard deletes the temporary file and directory when the attempt completes.
     CliSubprocess {
         /// Executable program path or name.
         program: String,
-        /// Command-line arguments (`{payload_file}` is replaced with the temporary JSON path).
+        /// Command-line arguments (must not contain `{payload_file}`).
         #[serde(default)]
         args: Vec<String>,
         /// Host environment variable names explicitly allowlisted into the sandboxed child.
@@ -584,9 +591,10 @@ pub enum HookTransport {
         #[serde(default)]
         extra_env: BTreeMap<String, String>,
     },
-    /// Posts the JSON payload to an `HTTP`/`HTTPS` webhook endpoint using `reqwest`.
+    /// Posts the JSON payload to an `HTTPS` (or explicitly permitted `HTTP`) webhook endpoint.
     HttpWebhook {
-        /// Webhook endpoint URL (`http://` or `https://`).
+        /// Webhook endpoint URL (`https://` by default, or `http://` when
+        /// [`HookPolicy::allow_insecure_http`] is enabled).
         url: String,
         /// Optional `Bearer` authorization token.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +665,13 @@ pub struct HookPolicy {
     /// Optional `4xx` HTTP status codes treated as retryable (`5xx` is always retryable).
     #[serde(default)]
     pub retryable_http_statuses: Vec<u16>,
+    /// Allows plaintext `http://` webhook URLs (`false` by default; requires `https://`).
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Allows webhook connections resolving to loopback, private RFC1918, link-local / IMDS,
+    /// ULA, multicast, or unspecified IPs (`false` by default).
+    #[serde(default)]
+    pub allow_private_ips: bool,
 }
 
 impl HookPolicy {
@@ -671,6 +686,8 @@ impl HookPolicy {
             strict_capability_check: true,
             fallback_disposition: None,
             retryable_http_statuses: Vec::new(),
+            allow_insecure_http: false,
+            allow_private_ips: false,
         }
     }
 
@@ -681,7 +698,8 @@ impl HookPolicy {
         self
     }
 
-    /// Sets the maximum number of retry attempts after an initial transient failure.
+    /// Sets the maximum number of retry attempts after an initial transient failure (capped at
+    /// [`MAX_HOOK_RETRIES`]).
     #[must_use]
     pub const fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
@@ -695,7 +713,8 @@ impl HookPolicy {
         self
     }
 
-    /// Sets the maximum accepted hook response size in bytes.
+    /// Sets the maximum accepted hook response size in bytes (capped at
+    /// [`MAX_HOOK_RESPONSE_BYTES`]).
     #[must_use]
     pub const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
         self.max_response_bytes = max_response_bytes;
@@ -720,6 +739,21 @@ impl HookPolicy {
     #[must_use]
     pub fn with_retryable_http_statuses(mut self, statuses: Vec<u16>) -> Self {
         self.retryable_http_statuses = statuses;
+        self
+    }
+
+    /// Controls whether plaintext `http://` webhook URLs are permitted (unsafe outside isolated
+    /// local tests).
+    #[must_use]
+    pub const fn with_allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
+
+    /// Controls whether private, loopback, or link-local webhook destination IPs are permitted.
+    #[must_use]
+    pub const fn with_allow_private_ips(mut self, allow: bool) -> Self {
+        self.allow_private_ips = allow;
         self
     }
 
@@ -800,7 +834,6 @@ pub struct HookDispatcher {
     transport: HookTransport,
     policy: HookPolicy,
     sandbox: SandboxRunner,
-    http_client: Option<reqwest::Client>,
 }
 
 impl HookDispatcher {
@@ -808,12 +841,13 @@ impl HookDispatcher {
     ///
     /// # Errors
     ///
-    /// Returns [`HookError::InvalidConfig`] if `policy.timeout` or `max_response_bytes` is zero,
-    /// if a CLI command/environment specification is invalid, or if a webhook URL/header/token is
-    /// malformed.
+    /// Returns [`HookError::InvalidConfig`] if `policy` bounds (`timeout`, `max_retries`,
+    /// `max_response_bytes`) fail validation, if a CLI command/environment specification is
+    /// invalid or uses `{payload_file}`, or if a webhook URL/header/token violates SSRF/HTTPS
+    /// rules.
     pub fn new(transport: HookTransport, policy: HookPolicy) -> Result<Self> {
         validate_policy(&policy)?;
-        let http_client = validate_transport(&transport, &policy)?;
+        validate_transport(&transport, &policy)?;
 
         let effective_max = match &transport {
             HookTransport::CliSubprocess { .. } => policy.max_response_bytes,
@@ -828,7 +862,6 @@ impl HookDispatcher {
             transport,
             policy,
             sandbox,
-            http_client,
         })
     }
 
@@ -1061,16 +1094,13 @@ impl HookDispatcher {
         env_allowlist: &[String],
         extra_env: &BTreeMap<String, String>,
         payload_bytes: &[u8],
-        working_dir: Option<&Path>,
+        _working_dir: Option<&Path>,
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<u8>> {
-        let payload_guard = TempPayloadGuard::create(payload_bytes, working_dir)?;
+        // Always isolate CLI hook execution inside an ephemeral `0700` directory cleaned up on
+        // drop, passing the payload path strictly via `DVALIN_HOOK_PAYLOAD_FILE`.
+        let payload_guard = TempPayloadGuard::create(payload_bytes)?;
         let payload_path_str = payload_guard.payload_path().to_string_lossy().into_owned();
-
-        let expanded_args: Vec<String> = args
-            .iter()
-            .map(|arg| arg.replace(PAYLOAD_FILE_ARG_PLACEHOLDER, &payload_path_str))
-            .collect();
 
         let mut merged_env = extra_env.clone();
         merged_env.insert(PAYLOAD_FILE_ENV_VAR.to_owned(), payload_path_str);
@@ -1080,7 +1110,7 @@ impl HookDispatcher {
             .with_extra_env(merged_env);
 
         let spec = SandboxCommandSpec::new(program, payload_guard.working_dir())
-            .with_args(expanded_args)
+            .with_args(args.to_vec())
             .with_config(config);
 
         let output = self.sandbox.run_cancellable(&spec, cancel).await?;
@@ -1100,9 +1130,7 @@ impl HookDispatcher {
         payload_bytes: &[u8],
         cancel: Option<&CancelToken>,
     ) -> Result<Vec<u8>> {
-        let client = self.http_client.as_ref().ok_or_else(|| {
-            HookError::InvalidConfig("HTTP client not initialized for webhook transport".to_owned())
-        })?;
+        let client = resolve_and_build_pinned_client(url, &self.policy).await?;
         let header_map = build_webhook_headers(kind, bearer_token, headers)?;
         let request = client
             .post(url)
@@ -1236,29 +1264,11 @@ async fn send_and_read_webhook(
     let status_u16 = status.as_u16();
     let retryable = status.is_server_error()
         || (status.is_client_error() && retryable_4xx.contains(&status_u16));
-    let excerpt_bytes = read_error_excerpt_bytes(response, MAX_DIAGNOSTIC_EXCERPT_BYTES).await;
-    let body_excerpt = bounded_utf8_excerpt(&excerpt_bytes, MAX_DIAGNOSTIC_EXCERPT_BYTES);
+    drop(response);
     Err(HookError::HttpStatus {
         status: status_u16,
         retryable,
-        body_excerpt,
     })
-}
-
-async fn read_error_excerpt_bytes(mut response: reqwest::Response, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = remaining.min(chunk.len());
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= max_bytes {
-            break;
-        }
-    }
-    buf
 }
 
 async fn read_bounded_http_body(
@@ -1300,37 +1310,49 @@ fn validate_policy(policy: &HookPolicy) -> Result<()> {
             "hook policy timeout must be greater than zero".to_owned(),
         ));
     }
-    if policy.max_response_bytes == 0 {
-        return Err(HookError::InvalidConfig(
-            "hook policy max_response_bytes must be greater than zero".to_owned(),
-        ));
+    if policy.max_retries > MAX_HOOK_RETRIES {
+        return Err(HookError::InvalidConfig(format!(
+            "hook policy max_retries ({}) exceeds maximum {MAX_HOOK_RETRIES}",
+            policy.max_retries
+        )));
+    }
+    if policy.max_response_bytes == 0 || policy.max_response_bytes > MAX_HOOK_RESPONSE_BYTES {
+        return Err(HookError::InvalidConfig(format!(
+            "hook policy max_response_bytes ({}) must be in 1..={MAX_HOOK_RESPONSE_BYTES}",
+            policy.max_response_bytes
+        )));
     }
     Ok(())
 }
 
-fn validate_transport(
-    transport: &HookTransport,
-    policy: &HookPolicy,
-) -> Result<Option<reqwest::Client>> {
+fn validate_transport(transport: &HookTransport, policy: &HookPolicy) -> Result<()> {
     match transport {
         HookTransport::CliSubprocess {
             program,
             args,
             env_allowlist,
             extra_env,
-        } => {
-            validate_cli_transport(program, args, env_allowlist, extra_env)?;
-            Ok(None)
-        }
+        } => validate_cli_transport(program, args, env_allowlist, extra_env),
         HookTransport::HttpWebhook {
             url,
             bearer_token,
             headers,
             max_response_bytes,
         } => {
-            validate_webhook_transport(url, bearer_token.as_deref(), headers, *max_response_bytes)?;
-            let client = reqwest::Client::builder().timeout(policy.timeout).build()?;
-            Ok(Some(client))
+            validate_webhook_transport(
+                url,
+                bearer_token.as_deref(),
+                headers,
+                *max_response_bytes,
+                policy,
+            )?;
+            let _client = reqwest::Client::builder()
+                .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(policy.timeout)
+                .build()?;
+            Ok(())
         }
     }
 }
@@ -1346,10 +1368,17 @@ fn validate_cli_transport(
             "CLI hook program must be non-empty and must not contain NUL bytes".to_owned(),
         ));
     }
-    if args.iter().any(|arg| arg.contains('\0')) {
-        return Err(HookError::InvalidConfig(
-            "CLI hook args must not contain NUL bytes".to_owned(),
-        ));
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(HookError::InvalidConfig(
+                "CLI hook args must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if arg.contains(PAYLOAD_FILE_ARG_PLACEHOLDER) {
+            return Err(HookError::InvalidConfig(format!(
+                "CLI hook args must not contain `{PAYLOAD_FILE_ARG_PLACEHOLDER}`; read payload path from `{PAYLOAD_FILE_ENV_VAR}`"
+            )));
+        }
     }
     for key in env_allowlist {
         validate_env_key(key)?;
@@ -1374,23 +1403,160 @@ fn validate_env_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] & 0b1111_1110) == 18;
+    let is_ietf_prot = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    let is_test_net_1 = octets[0] == 192 && octets[1] == 0 && octets[2] == 2;
+    let is_test_net_2 = octets[0] == 198 && octets[1] == 51 && octets[2] == 100;
+    let is_test_net_3 = octets[0] == 203 && octets[1] == 0 && octets[2] == 113;
+    let is_reserved = (octets[0] & 0xf0) == 0xf0;
+
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || is_cgnat
+        || is_benchmark
+        || is_ietf_prot
+        || is_test_net_1
+        || is_test_net_2
+        || is_test_net_3
+        || is_reserved
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped);
+    }
+    let segs = ip.segments();
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && (segs[7] == 0 || segs[7] == 1)) {
+        let compat_v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        return is_forbidden_ipv4(compat_v4);
+    }
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+fn is_localhost_hostname(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+}
+
+async fn resolve_and_build_pinned_client(
+    url: &str,
+    policy: &HookPolicy,
+) -> Result<reqwest::Client> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| HookError::InvalidConfig(format!("invalid webhook URL `{url}`: {err}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| HookError::InvalidConfig(format!("webhook URL `{url}` is missing host")))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| HookError::InvalidConfig(format!("webhook URL `{url}` is missing port")))?;
+    let lookup_host_str = host.trim_start_matches('[').trim_end_matches(']');
+
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = lookup_host_str.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((lookup_host_str, port))
+            .await
+            .map_err(|err| {
+                HookError::InvalidConfig(format!("failed to resolve webhook host `{host}`: {err}"))
+            })?
+            .collect()
+    };
+
+    if resolved.is_empty() {
+        return Err(HookError::InvalidConfig(format!(
+            "webhook host `{host}` resolved to no addresses"
+        )));
+    }
+
+    if !policy.allow_private_ips {
+        for addr in &resolved {
+            if is_forbidden_ssrf_ip(addr.ip()) {
+                return Err(HookError::InvalidConfig(format!(
+                    "webhook URL `{url}` resolves to blocked private/reserved IP {}",
+                    addr.ip()
+                )));
+            }
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(policy.timeout);
+
+    if lookup_host_str.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(lookup_host_str, &resolved);
+    }
+
+    Ok(builder.build()?)
+}
+
 fn validate_webhook_transport(
     url: &str,
     bearer_token: Option<&str>,
     headers: &BTreeMap<String, String>,
     max_response_bytes: usize,
+    policy: &HookPolicy,
 ) -> Result<()> {
-    if max_response_bytes == 0 {
-        return Err(HookError::InvalidConfig(
-            "webhook max_response_bytes must be greater than zero".to_owned(),
-        ));
+    if max_response_bytes == 0 || max_response_bytes > MAX_HOOK_RESPONSE_BYTES {
+        return Err(HookError::InvalidConfig(format!(
+            "webhook max_response_bytes ({max_response_bytes}) must be in 1..={MAX_HOOK_RESPONSE_BYTES}"
+        )));
     }
     let parsed = reqwest::Url::parse(url)
         .map_err(|err| HookError::InvalidConfig(format!("invalid webhook URL `{url}`: {err}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+    match parsed.scheme() {
+        "https" => {}
+        "http" if policy.allow_insecure_http => {}
+        "http" => {
+            return Err(HookError::InvalidConfig(format!(
+                "webhook URL `{url}` requires https:// unless allow_insecure_http is enabled"
+            )));
+        }
+        _ => {
+            return Err(HookError::InvalidConfig(format!(
+                "webhook URL `{url}` must use https (or http when allow_insecure_http is enabled)"
+            )));
+        }
+    }
+    let Some(host) = parsed.host_str() else {
         return Err(HookError::InvalidConfig(format!(
-            "webhook URL `{url}` must use http or https with a host"
+            "webhook URL `{url}` must include a host"
         )));
+    };
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if !policy.allow_private_ips {
+        if let Ok(ip) = clean_host.parse::<IpAddr>()
+            && is_forbidden_ssrf_ip(ip)
+        {
+            return Err(HookError::InvalidConfig(format!(
+                "webhook URL `{url}` targets blocked private/reserved IP {ip}"
+            )));
+        }
+        if is_localhost_hostname(clean_host) {
+            return Err(HookError::InvalidConfig(format!(
+                "webhook URL `{url}` targets blocked localhost hostname"
+            )));
+        }
     }
     if let Some(token) = bearer_token {
         if token.is_empty() {
@@ -1647,31 +1813,22 @@ fn bounded_utf8_excerpt(bytes: &[u8], max_bytes: usize) -> String {
 struct TempPayloadGuard {
     payload_path: PathBuf,
     working_dir: PathBuf,
-    ephemeral_dir: Option<PathBuf>,
 }
 
 impl TempPayloadGuard {
-    fn create(payload_bytes: &[u8], requested_working_dir: Option<&Path>) -> Result<Self> {
+    fn create(payload_bytes: &[u8]) -> Result<Self> {
         let base_tmp = std::env::temp_dir();
         let pid = std::process::id();
-
-        let (working_dir, ephemeral_dir, payload_path) = if let Some(dir) = requested_working_dir {
-            let payload_path = create_unique_payload_file(&base_tmp, pid, payload_bytes)?;
-            (dir.to_path_buf(), None, payload_path)
-        } else {
-            let dir = create_unique_ephemeral_dir(&base_tmp, pid)?;
-            let mut guard_dir = EphemeralDirGuard {
-                path: Some(dir.clone()),
-            };
-            let payload_path = create_unique_payload_file(&dir, pid, payload_bytes)?;
-            let dir_owned = guard_dir.disarm().unwrap_or(dir);
-            (dir_owned.clone(), Some(dir_owned), payload_path)
+        let dir = create_unique_ephemeral_dir(&base_tmp, pid)?;
+        let mut guard_dir = EphemeralDirGuard {
+            path: Some(dir.clone()),
         };
+        let payload_path = create_unique_payload_file(&dir, pid, payload_bytes)?;
+        let working_dir = guard_dir.disarm().unwrap_or(dir);
 
         Ok(Self {
             payload_path,
             working_dir,
-            ephemeral_dir,
         })
     }
 
@@ -1687,9 +1844,7 @@ impl TempPayloadGuard {
 impl Drop for TempPayloadGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.payload_path);
-        if let Some(dir) = &self.ephemeral_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
+        let _ = fs::remove_dir_all(&self.working_dir);
     }
 }
 
@@ -1863,7 +2018,7 @@ mod tests {
     #[test]
     fn dispatcher_rejects_invalid_configs_up_front() {
         assert!(matches!(
-            HookDispatcher::new(HookTransport::cli("", Vec::new()), HookPolicy::default(),),
+            HookDispatcher::new(HookTransport::cli("", Vec::new()), HookPolicy::default()),
             Err(HookError::InvalidConfig(_))
         ));
 
@@ -1894,7 +2049,7 @@ mod tests {
         assert!(matches!(
             HookDispatcher::new(
                 HookTransport::HttpWebhook {
-                    url: "http://127.0.0.1:8080/hook".to_owned(),
+                    url: "https://hooks.example.com/hook".to_owned(),
                     bearer_token: Some(String::new()),
                     headers: BTreeMap::new(),
                     max_response_bytes: 1024,
@@ -1907,7 +2062,7 @@ mod tests {
         assert!(matches!(
             HookDispatcher::new(
                 HookTransport::HttpWebhook {
-                    url: "http://127.0.0.1:8080/hook".to_owned(),
+                    url: "https://hooks.example.com/hook".to_owned(),
                     bearer_token: None,
                     headers: BTreeMap::from([("bad header".to_owned(), "v".to_owned())]),
                     max_response_bytes: 1024,
@@ -1916,6 +2071,75 @@ mod tests {
             ),
             Err(HookError::InvalidConfig(_))
         ));
+
+        assert!(matches!(
+            HookDispatcher::new(
+                HookTransport::cli("/bin/echo", vec!["{payload_file}".to_owned()]),
+                HookPolicy::default(),
+            ),
+            Err(HookError::InvalidConfig(_))
+        ));
+
+        assert!(matches!(
+            HookDispatcher::new(
+                HookTransport::cli("/bin/true", Vec::new()),
+                HookPolicy::default().with_max_retries(MAX_HOOK_RETRIES + 1),
+            ),
+            Err(HookError::InvalidConfig(_))
+        ));
+
+        assert!(matches!(
+            HookDispatcher::new(
+                HookTransport::cli("/bin/true", Vec::new()),
+                HookPolicy::default().with_max_response_bytes(MAX_HOOK_RESPONSE_BYTES + 1),
+            ),
+            Err(HookError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn webhook_ssrf_blocks_private_reserved_and_insecure_urls() -> TestResult {
+        assert!(matches!(
+            HookDispatcher::new(
+                HookTransport::webhook("http://hooks.example.com/hook"),
+                HookPolicy::default(),
+            ),
+            Err(HookError::InvalidConfig(_))
+        ));
+
+        for blocked_url in [
+            "https://127.0.0.1:8080/hook",
+            "https://10.1.2.3/hook",
+            "https://172.16.5.4/hook",
+            "https://192.168.1.50/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]:8443/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+            "https://[fc00::1]/hook",
+            "https://[fe80::1]/hook",
+            "https://localhost/hook",
+        ] {
+            assert!(
+                matches!(
+                    HookDispatcher::new(HookTransport::webhook(blocked_url), HookPolicy::default()),
+                    Err(HookError::InvalidConfig(_))
+                ),
+                "expected SSRF block for {blocked_url}"
+            );
+        }
+
+        let public_v4: IpAddr = "93.184.216.34".parse()?;
+        assert!(!is_forbidden_ssrf_ip(public_v4));
+        let redacted_err = HookError::HttpStatus {
+            status: 502,
+            retryable: true,
+        };
+        assert_eq!(
+            redacted_err.to_string(),
+            "hook HTTP endpoint returned status 502"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2011,7 +2235,7 @@ mod tests {
         let payload_path;
         let working_dir_path;
         {
-            let guard = TempPayloadGuard::create(b"{\"hello\":true}", None)?;
+            let guard = TempPayloadGuard::create(b"{\"hello\":true}")?;
             payload_path = guard.payload_path().to_path_buf();
             working_dir_path = guard.working_dir().to_path_buf();
             assert!(payload_path.is_file());

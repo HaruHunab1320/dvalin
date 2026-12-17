@@ -16,13 +16,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::action_cache::{
-    ActionCache, ActionCacheError, ActionKey, ActionKeyInput, ExecutionRecord,
+    ActionCache, ActionCacheError, ActionKey, ActionKeyInput, CacheTrustTier,
 };
 use crate::error::ForgeError;
 use crate::graph::{DEFAULT_CONFIG_PATH, TargetGraph, TargetSpec, TargetTier};
-use crate::prune::{AffectedPruner, hash_to_blob_id};
+use crate::prune::{AffectedPruner, PrunePlan, hash_to_blob_id};
 use crate::sandbox::{DEFAULT_SANDBOX_TIMEOUT, WorkerError};
-use crate::worker::{WarmWorkerPool, WorkerJob, WorkerJobResult};
+use crate::worker::{WarmWorkerPool, WorkerJob, WorkerJobResult, WorkerOutputCapture};
 
 static NEXT_BISECT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -398,6 +398,12 @@ pub struct BisectRequest {
     pub config_path: Option<CanonicalPath>,
     /// Indicates the caller already observed `commits.last()` failing `failed_targets`.
     pub head_confirmed_failing: bool,
+    /// Maximum fresh retry attempts per target probe to suppress flaky failures.
+    #[serde(default)]
+    pub max_flaky_retries: usize,
+    /// Cache trust tier used for reads and any newly captured passing probe results.
+    #[serde(default)]
+    pub trust_tier: CacheTrustTier,
 }
 
 impl BisectRequest {
@@ -413,6 +419,8 @@ impl BisectRequest {
             default_timeout: DEFAULT_SANDBOX_TIMEOUT,
             config_path: None,
             head_confirmed_failing: false,
+            max_flaky_retries: 0,
+            trust_tier: CacheTrustTier::Main,
         }
     }
 
@@ -455,6 +463,20 @@ impl BisectRequest {
     #[must_use]
     pub const fn with_head_confirmed_failing(mut self, confirmed: bool) -> Self {
         self.head_confirmed_failing = confirmed;
+        self
+    }
+
+    /// Sets the maximum retry attempts per failing target probe during bisection.
+    #[must_use]
+    pub const fn with_max_flaky_retries(mut self, max_flaky_retries: usize) -> Self {
+        self.max_flaky_retries = max_flaky_retries;
+        self
+    }
+
+    /// Sets the [`CacheTrustTier`] isolating cache reads/writes for bisection probes.
+    #[must_use]
+    pub const fn with_trust_tier(mut self, trust_tier: CacheTrustTier) -> Self {
+        self.trust_tier = trust_tier;
         self
     }
 }
@@ -661,6 +683,14 @@ impl BisectEngine {
     /// [`BisectError::Core`] / [`BisectError::Forge`] / [`BisectError::ActionCache`] /
     /// [`BisectError::Worker`] on infrastructure errors.
     pub async fn bisect(&self, request: &BisectRequest) -> Result<BisectReport, BisectError> {
+        self.bisect_with_graph(request, &self.graph).await
+    }
+
+    pub(crate) async fn bisect_with_graph(
+        &self,
+        request: &BisectRequest,
+        graph: &Arc<TargetGraph>,
+    ) -> Result<BisectReport, BisectError> {
         if request.commits.is_empty() {
             return Err(BisectError::InvalidRequest(
                 "cannot bisect an empty commit batch".to_owned(),
@@ -668,7 +698,9 @@ impl BisectEngine {
         }
 
         let mut lookup = CasObjectLookup::new();
-        let target_specs = self.resolve_bisect_targets(request, &mut lookup).await?;
+        let (effective_graph, target_specs) = self
+            .resolve_bisect_targets(request, graph, &mut lookup)
+            .await?;
         if target_specs.is_empty() {
             return Err(BisectError::InvalidRequest(
                 "no target selected for bisection".to_owned(),
@@ -676,8 +708,22 @@ impl BisectEngine {
         }
 
         let target_names: Vec<String> = target_specs.iter().map(|s| s.name.clone()).collect();
+        let mut steps = Vec::new();
+        let mut cache_hits = 0usize;
+        let mut worker_runs = 0usize;
+
+        self.verify_base_tree_passes(
+            request,
+            &effective_graph,
+            &target_names,
+            &mut lookup,
+            &mut cache_hits,
+            &mut worker_runs,
+        )
+        .await?;
+
         let run_cfg = TargetRunConfig {
-            graph: self.graph.as_ref(),
+            graph: effective_graph.as_ref(),
             action_cache: &self.action_cache,
             worker_pool: &self.worker_pool,
             cas: self.cas.as_ref(),
@@ -685,11 +731,10 @@ impl BisectEngine {
             default_env: &request.default_env,
             default_timeout: request.default_timeout,
             config_path: request.config_path.as_ref(),
+            max_flaky_retries: request.max_flaky_retries,
+            trust_tier: request.trust_tier,
         };
 
-        let mut steps = Vec::new();
-        let mut cache_hits = 0usize;
-        let mut worker_runs = 0usize;
         let mut observed_failure: Option<(usize, Vec<String>)> = None;
 
         let mut lo = 0usize;
@@ -747,6 +792,69 @@ impl BisectEngine {
             worker_runs,
             steps,
         })
+    }
+
+    async fn verify_base_tree_passes(
+        &self,
+        request: &BisectRequest,
+        effective_graph: &Arc<TargetGraph>,
+        target_names: &[String],
+        lookup: &mut CasObjectLookup,
+        cache_hits: &mut usize,
+        worker_runs: &mut usize,
+    ) -> Result<(), BisectError> {
+        let base_graph_opt = load_target_graph_from_tree(
+            self.cas.as_ref(),
+            lookup,
+            request.batch_base_tree,
+            request
+                .config_path
+                .as_ref()
+                .or_else(|| effective_graph.config_path()),
+        )
+        .await?;
+        let base_graph = base_graph_opt.as_ref().unwrap_or(effective_graph.as_ref());
+        let base_specs: Vec<TargetSpec> = base_graph
+            .topo_order()
+            .into_iter()
+            .filter(|spec| target_names.contains(&spec.name))
+            .cloned()
+            .collect();
+        if base_specs.is_empty() {
+            return Ok(());
+        }
+
+        let base_run_cfg = TargetRunConfig {
+            graph: base_graph,
+            action_cache: &self.action_cache,
+            worker_pool: &self.worker_pool,
+            cas: self.cas.as_ref(),
+            repo_id: &self.repo_id,
+            default_env: &request.default_env,
+            default_timeout: request.default_timeout,
+            config_path: request.config_path.as_ref(),
+            max_flaky_retries: request.max_flaky_retries,
+            trust_tier: request.trust_tier,
+        };
+        let base_eval = evaluate_commit_targets(
+            &base_run_cfg,
+            lookup,
+            request.batch_base_tree,
+            &base_specs,
+            request.max_flaky_retries,
+            true,
+        )
+        .await?;
+        *cache_hits += base_eval.cache_hits;
+        *worker_runs += base_eval.worker_runs;
+        if !base_eval.failed_targets.is_empty() {
+            return Err(BisectError::InvalidRequest(format!(
+                "batch_base_tree {} already fails targets [{}]; cannot bisect",
+                request.batch_base_tree,
+                base_eval.failed_targets.join(", ")
+            )));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -873,48 +981,135 @@ impl BisectEngine {
     async fn resolve_bisect_targets(
         &self,
         request: &BisectRequest,
+        graph: &Arc<TargetGraph>,
         lookup: &mut CasObjectLookup,
-    ) -> Result<Vec<TargetSpec>, BisectError> {
+    ) -> Result<(Arc<TargetGraph>, Vec<TargetSpec>), BisectError> {
+        let Some(head_commit) = request.commits.last() else {
+            return Ok((Arc::clone(graph), Vec::new()));
+        };
+
+        let (effective_graph, plan) = resolve_graph_and_prune(
+            self.cas.as_ref(),
+            lookup,
+            Some(&request.batch_base_tree),
+            &head_commit.tree_id,
+            graph,
+            request.config_path.as_ref(),
+        )
+        .await?;
+
         if !request.failed_targets.is_empty() {
             let mut wanted = BTreeSet::new();
             for name in &request.failed_targets {
-                if !self.graph.contains(name) {
+                if !effective_graph.contains(name) {
                     return Err(BisectError::UnknownTarget(name.clone()));
                 }
                 wanted.insert(name.as_str());
             }
-            return Ok(self
-                .graph
+            let specs = effective_graph
                 .topo_order()
                 .into_iter()
                 .filter(|spec| wanted.contains(spec.name.as_str()))
                 .cloned()
-                .collect());
+                .collect();
+            return Ok((effective_graph, specs));
         }
 
-        let Some(head_commit) = request.commits.last() else {
-            return Ok(Vec::new());
-        };
-        lookup
-            .preload_trees(self.cas.as_ref(), request.batch_base_tree)
-            .await?;
-        lookup
-            .preload_trees(self.cas.as_ref(), head_commit.tree_id)
-            .await?;
-
-        let pruner = make_pruner(self.graph.as_ref(), request.config_path.as_ref());
-        let plan = pruner.prune_trees(
-            Some(&request.batch_base_tree),
-            &head_commit.tree_id,
-            lookup,
-            lookup,
-        )?;
-
-        Ok(match request.tier_filter {
+        let specs = match request.tier_filter {
             Some(tier) => plan.targets_for_tier(tier).into_iter().cloned().collect(),
             None => plan.affected_targets,
-        })
+        };
+        Ok((effective_graph, specs))
     }
+}
+
+pub(crate) async fn load_target_graph_from_tree(
+    cas: &dyn CasStore,
+    lookup: &mut CasObjectLookup,
+    root: TreeId,
+    config_path: Option<&CanonicalPath>,
+) -> Result<Option<TargetGraph>, BisectError> {
+    let effective_path = match config_path {
+        Some(path) => path.clone(),
+        None => CanonicalPath::parse(DEFAULT_CONFIG_PATH)?,
+    };
+    lookup.preload_trees(cas, root).await?;
+
+    let segments: Vec<&str> = effective_path.as_str().split('/').collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+
+    let mut curr_id = root;
+    for &seg in &segments[..segments.len() - 1] {
+        let Some(tree) = lookup.get_tree(&curr_id) else {
+            return Ok(None);
+        };
+        let next = tree
+            .entries()
+            .find(|entry| entry.name == seg)
+            .and_then(|entry| match entry.kind {
+                EntryKind::Tree { id } => Some(id),
+                EntryKind::Blob { .. } | EntryKind::Symlink { .. } => None,
+            });
+        let Some(next_id) = next else {
+            return Ok(None);
+        };
+        curr_id = next_id;
+    }
+
+    let Some(leaf_tree) = lookup.get_tree(&curr_id) else {
+        return Ok(None);
+    };
+    let blob_id = leaf_tree
+        .entries()
+        .find(|entry| entry.name == segments[segments.len() - 1])
+        .and_then(|entry| match entry.kind {
+            EntryKind::Blob { id, .. } => Some(id),
+            EntryKind::Tree { .. } | EntryKind::Symlink { .. } => None,
+        });
+    let Some(blob_id) = blob_id else {
+        return Ok(None);
+    };
+
+    let bytes = lookup.load_blob(cas, blob_id).await?;
+    let toml_text = std::str::from_utf8(bytes).map_err(|err| {
+        BisectError::InvalidRequest(format!(
+            "manifest `{effective_path}` is not valid UTF-8: {err}"
+        ))
+    })?;
+    let graph = TargetGraph::from_toml_str(toml_text)?;
+    Ok(Some(graph))
+}
+
+pub(crate) async fn resolve_graph_and_prune(
+    cas: &dyn CasStore,
+    lookup: &mut CasObjectLookup,
+    base_tree: Option<&TreeId>,
+    head_tree: &TreeId,
+    fallback_graph: &Arc<TargetGraph>,
+    config_path: Option<&CanonicalPath>,
+) -> Result<(Arc<TargetGraph>, PrunePlan), BisectError> {
+    if let Some(base) = base_tree {
+        lookup.preload_trees(cas, *base).await?;
+    }
+    lookup.preload_trees(cas, *head_tree).await?;
+
+    let effective_cfg_path = config_path.or_else(|| fallback_graph.config_path());
+    let plan = make_pruner(fallback_graph.as_ref(), effective_cfg_path)
+        .prune_trees(base_tree, head_tree, lookup, lookup)?;
+
+    if plan.config_changed
+        && let Some(reloaded) =
+            load_target_graph_from_tree(cas, lookup, *head_tree, effective_cfg_path).await?
+    {
+        let reloaded_arc = Arc::new(reloaded);
+        let reloaded_plan = make_pruner(reloaded_arc.as_ref(), effective_cfg_path)
+            .prune_trees(base_tree, head_tree, lookup, lookup)?;
+        return Ok((reloaded_arc, reloaded_plan));
+    }
+
+    Ok((Arc::clone(fallback_graph), plan))
 }
 
 async fn probe_bisect_commit(
@@ -925,8 +1120,15 @@ async fn probe_bisect_commit(
     step: usize,
     target_specs: &[TargetSpec],
 ) -> Result<BisectStep, BisectError> {
-    let outcome =
-        evaluate_commit_targets(run_cfg, lookup, commit.tree_id, target_specs, 0, true).await?;
+    let outcome = evaluate_commit_targets(
+        run_cfg,
+        lookup,
+        commit.tree_id,
+        target_specs,
+        run_cfg.max_flaky_retries,
+        true,
+    )
+    .await?;
     let passed = outcome.failed_targets.is_empty();
     Ok(BisectStep {
         step,
@@ -949,6 +1151,8 @@ pub(crate) struct TargetRunConfig<'a> {
     pub default_env: &'a BTreeMap<String, String>,
     pub default_timeout: Duration,
     pub config_path: Option<&'a CanonicalPath>,
+    pub max_flaky_retries: usize,
+    pub trust_tier: CacheTrustTier,
 }
 
 pub(crate) struct BatchTargetEvalOutcome {
@@ -999,11 +1203,16 @@ pub(crate) fn compute_tree_action_keys(
         let digest = digests.get(&spec.name).copied().ok_or_else(|| {
             BisectError::InvalidRequest(format!("missing input digest for target `{}`", spec.name))
         })?;
+        let ceiling = pool_sandbox
+            .env_ceiling_allowlist
+            .as_deref()
+            .unwrap_or(&pool_sandbox.env_allowlist);
         let env = build_effective_env(
-            &pool_sandbox.env_allowlist,
+            ceiling,
             &spec.env_allowlist,
             &pool_sandbox.extra_env,
             default_env,
+            pool_sandbox.env_ceiling_allowlist.as_deref(),
         );
         let allowlist: Vec<String> = env.keys().cloned().collect();
         let deps: Vec<(String, ActionKey)> = spec
@@ -1019,6 +1228,7 @@ pub(crate) fn compute_tree_action_keys(
             spec.command.iter().map(String::as_str),
         )
         .with_deps(deps)
+        .with_outputs(spec.outputs.iter().map(String::as_str))
         .with_env_allowlist(allowlist)
         .with_env(env)
         .compute_key()?;
@@ -1030,14 +1240,18 @@ pub(crate) fn compute_tree_action_keys(
 }
 
 fn build_effective_env(
-    pool_allowlist: &[String],
+    ceiling_allowlist: &[String],
     target_allowlist: &[String],
     pool_extra: &BTreeMap<String, String>,
     default_env: &BTreeMap<String, String>,
+    explicit_ceiling: Option<&[String]>,
 ) -> BTreeMap<String, String> {
+    let ceiling_set: BTreeSet<&str> = ceiling_allowlist.iter().map(String::as_str).collect();
     let mut env = BTreeMap::new();
-    for key in pool_allowlist.iter().chain(target_allowlist.iter()) {
-        if let Some(val) = std::env::var_os(key) {
+    for key in target_allowlist {
+        if ceiling_set.contains(key.as_str())
+            && let Some(val) = std::env::var_os(key)
+        {
             let lossy = val.to_string_lossy().into_owned();
             env.insert(key.clone(), lossy);
         }
@@ -1045,8 +1259,20 @@ fn build_effective_env(
     for (k, v) in pool_extra {
         env.insert(k.clone(), v.clone());
     }
-    for (k, v) in default_env {
-        env.insert(k.clone(), v.clone());
+    match explicit_ceiling {
+        Some(ceiling) => {
+            let allowed: BTreeSet<&str> = ceiling.iter().map(String::as_str).collect();
+            for (k, v) in default_env {
+                if allowed.contains(k.as_str()) {
+                    env.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        None => {
+            for (k, v) in default_env {
+                env.insert(k.clone(), v.clone());
+            }
+        }
     }
     env
 }
@@ -1125,67 +1351,52 @@ async fn evaluate_single_target(
     action_key: ActionKey,
     max_retries: usize,
 ) -> Result<SingleTargetOutcome, BisectError> {
-    let mut cache_hit = false;
-    let mut worker_runs = 0usize;
-    let mut retries_used = 0usize;
-    let mut last_job_result: Option<WorkerJobResult> = None;
+    if let Some(cached) = cfg
+        .action_cache
+        .get_for_tier(&action_key, cfg.trust_tier)
+        .await?
+        && cached.exit_code == 0
+    {
+        return Ok(SingleTargetOutcome {
+            passed: true,
+            cache_hit: true,
+            worker_runs: 0,
+            retries_used: 0,
+        });
+    }
 
-    if let Some(cached) = cfg.action_cache.get(&action_key).await? {
-        cache_hit = true;
-        if cached.exit_code == 0 {
-            return Ok(SingleTargetOutcome {
-                passed: true,
-                cache_hit: true,
-                worker_runs: 0,
-                retries_used: 0,
-            });
-        }
-        if max_retries == 0 {
-            return Ok(SingleTargetOutcome {
-                passed: false,
-                cache_hit: true,
-                worker_runs: 0,
-                retries_used: 0,
-            });
-        }
-    } else {
+    let mut worker_runs = 1usize;
+    let first_res = run_worker_job(cfg, spec, tree_id, action_key).await?;
+    if first_res.succeeded() {
+        return Ok(SingleTargetOutcome {
+            passed: true,
+            cache_hit: false,
+            worker_runs,
+            retries_used: 0,
+        });
+    }
+
+    let mut retries_used = 0usize;
+    for _ in 0..max_retries {
+        retries_used += 1;
         worker_runs += 1;
-        let first_res = run_worker_job(cfg, spec, tree_id).await?;
-        if first_res.succeeded() {
-            record_worker_result(cfg, action_key, &first_res).await?;
+        let retry_res = run_worker_job(cfg, spec, tree_id, action_key).await?;
+        if retry_res.succeeded() {
             return Ok(SingleTargetOutcome {
                 passed: true,
                 cache_hit: false,
                 worker_runs,
-                retries_used: 0,
-            });
-        }
-        last_job_result = Some(first_res);
-    }
-
-    for _ in 0..max_retries {
-        retries_used += 1;
-        worker_runs += 1;
-        let retry_res = run_worker_job(cfg, spec, tree_id).await?;
-        if retry_res.succeeded() {
-            record_worker_result(cfg, action_key, &retry_res).await?;
-            return Ok(SingleTargetOutcome {
-                passed: true,
-                cache_hit,
-                worker_runs,
                 retries_used,
             });
         }
-        last_job_result = Some(retry_res);
     }
 
-    if let Some(final_res) = last_job_result {
-        record_worker_result(cfg, action_key, &final_res).await?;
-    }
-
+    // Do NOT cache non-zero exit codes or runs where `!res.workspace_cleaned`:
+    // `WarmWorkerPool` stages declared outputs before workspace destruction and publishes to the
+    // cache index strictly on `exit_code == Some(0)` and `workspace_cleaned == true`.
     Ok(SingleTargetOutcome {
         passed: false,
-        cache_hit,
+        cache_hit: false,
         worker_runs,
         retries_used,
     })
@@ -1195,12 +1406,20 @@ async fn run_worker_job(
     cfg: &TargetRunConfig<'_>,
     spec: &TargetSpec,
     tree_id: TreeId,
+    action_key: ActionKey,
 ) -> Result<WorkerJobResult, BisectError> {
     let seq = NEXT_BISECT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let job_id = format!("forge-{}-{seq}", sanitize_job_slug(&spec.name));
     let timeout = spec
         .timeout_secs
         .map_or(cfg.default_timeout, Duration::from_secs);
+
+    let capture = WorkerOutputCapture {
+        cache: cfg.action_cache.clone(),
+        action_key,
+        trust_tier: cfg.trust_tier,
+        declared_outputs: spec.outputs.clone(),
+    };
 
     let job = WorkerJob::new(
         job_id,
@@ -1211,7 +1430,8 @@ async fn run_worker_job(
     )
     .with_env_allowlist(spec.env_allowlist.clone())
     .with_extra_env(cfg.default_env.clone())
-    .with_timeout(timeout);
+    .with_timeout(timeout)
+    .with_output_capture(capture);
 
     let res = cfg.worker_pool.execute_job(job).await?;
     if res.cancelled {
@@ -1222,34 +1442,6 @@ async fn run_worker_job(
         .into());
     }
     Ok(res)
-}
-
-async fn record_worker_result(
-    cfg: &TargetRunConfig<'_>,
-    action_key: ActionKey,
-    res: &WorkerJobResult,
-) -> Result<(), BisectError> {
-    if res.cancelled || res.timed_out {
-        return Ok(());
-    }
-    let Some(exit_code) = res.exit_code else {
-        return Ok(());
-    };
-    let stdout = cfg.cas.get_blob(&res.stdout_blob).await?;
-    let stderr = cfg.cas.get_blob(&res.stderr_blob).await?;
-    let _ = cfg
-        .action_cache
-        .record_execution(ExecutionRecord::new(
-            action_key,
-            exit_code,
-            &stdout,
-            &stderr,
-            cfg.action_cache.cache_dir(),
-            &[],
-            res.duration_ms,
-        ))
-        .await?;
-    Ok(())
 }
 
 fn sanitize_job_slug(name: &str) -> String {

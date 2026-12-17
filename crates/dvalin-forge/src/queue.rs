@@ -6,15 +6,18 @@ use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use dvalin_core::{CanonicalPath, CasStore, ChangesetId, DvalinError, RepoId, TreeId};
+use dvalin_core::{
+    CanonicalPath, CasStore, ChangesetId, DvalinError, RepoId, TreeId, TreeMergeOutcome,
+    merge_trees,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::action_cache::{ActionCache, ActionCacheError};
+use crate::action_cache::{ActionCache, ActionCacheError, CacheTrustTier};
 use crate::bisect::{
     BatchCommit, BisectEngine, BisectError, BisectReport, BisectRequest, CasObjectLookup,
-    RevertOutcome, RevertPlan, TargetRunConfig, evaluate_commit_targets, make_pruner,
+    RevertOutcome, RevertPlan, TargetRunConfig, evaluate_commit_targets, resolve_graph_and_prune,
 };
 use crate::error::ForgeError;
 use crate::graph::{TargetGraph, TargetSpec, TargetTier};
@@ -223,6 +226,12 @@ pub struct BatchOutcome {
     pub status: BatchStatus,
 }
 
+struct PipelineState {
+    public: OptimisticQueueState,
+    confirmed_graph: Arc<TargetGraph>,
+    optimistic_graph: Arc<TargetGraph>,
+}
+
 /// Optimistic CI landing pipeline coordinating `Fast` pre-land gating, batched `Heavy` verification,
 /// flaky retries, automated bisection, and 3-way compensating reverts.
 pub struct OptimisticLandPipeline {
@@ -233,8 +242,9 @@ pub struct OptimisticLandPipeline {
     cas: Arc<dyn CasStore>,
     repo_id: RepoId,
     bisect_engine: BisectEngine,
-    state: StdMutex<OptimisticQueueState>,
-    op_lock: TokioMutex<()>,
+    state: StdMutex<PipelineState>,
+    submit_lock: TokioMutex<()>,
+    flush_lock: TokioMutex<()>,
 }
 
 impl fmt::Debug for OptimisticLandPipeline {
@@ -280,11 +290,16 @@ impl OptimisticLandPipeline {
             repo_id.clone(),
         );
 
-        let state = OptimisticQueueState {
+        let public = OptimisticQueueState {
             confirmed_tree: initial_confirmed_tree,
             optimistic_head_tree: initial_confirmed_tree,
             pending_batch: Vec::new(),
             batch_seq: 0,
+        };
+        let state = PipelineState {
+            public,
+            confirmed_graph: Arc::clone(&graph),
+            optimistic_graph: Arc::clone(&graph),
         };
 
         Ok(Self {
@@ -296,20 +311,36 @@ impl OptimisticLandPipeline {
             repo_id,
             bisect_engine,
             state: StdMutex::new(state),
-            op_lock: TokioMutex::new(()),
+            submit_lock: TokioMutex::new(()),
+            flush_lock: TokioMutex::new(()),
         })
+    }
+
+    /// Returns the initial [`TargetGraph`] supplied at pipeline construction.
+    #[must_use]
+    pub fn graph(&self) -> &Arc<TargetGraph> {
+        &self.graph
+    }
+
+    /// Returns the active [`TargetGraph`] at the current `confirmed_tree` watermark (updated
+    /// dynamically when batches modify `dvalin.toml`).
+    #[must_use]
+    pub fn confirmed_graph(&self) -> Arc<TargetGraph> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&guard.confirmed_graph)
+    }
+
+    /// Returns the active [`TargetGraph`] at the current `optimistic_head_tree` watermark.
+    #[must_use]
+    pub fn optimistic_graph(&self) -> Arc<TargetGraph> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&guard.optimistic_graph)
     }
 
     /// Returns the queue configuration.
     #[must_use]
     pub const fn config(&self) -> &OptimisticQueueConfig {
         &self.config
-    }
-
-    /// Returns the underlying [`TargetGraph`].
-    #[must_use]
-    pub fn graph(&self) -> &Arc<TargetGraph> {
-        &self.graph
     }
 
     /// Returns the backing [`ActionCache`].
@@ -346,28 +377,28 @@ impl OptimisticLandPipeline {
     #[must_use]
     pub fn state_snapshot(&self) -> OptimisticQueueState {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.clone()
+        guard.public.clone()
     }
 
     /// Returns the latest `Heavy`-confirmed watermark [`TreeId`].
     #[must_use]
     pub fn confirmed_tree(&self) -> TreeId {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.confirmed_tree
+        guard.public.confirmed_tree
     }
 
     /// Returns the latest optimistic head [`TreeId`].
     #[must_use]
     pub fn optimistic_head_tree(&self) -> TreeId {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.optimistic_head_tree
+        guard.public.optimistic_head_tree
     }
 
     /// Returns the number of pending commits awaiting [`OptimisticLandPipeline::flush_heavy_batch`].
     #[must_use]
     pub fn pending_len(&self) -> usize {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.pending_batch.len()
+        guard.public.pending_batch.len()
     }
 
     /// Returns `true` when the pending batch has reached `config.batch_size`.
@@ -378,6 +409,8 @@ impl OptimisticLandPipeline {
 
     /// Evaluates `candidate` against all affected [`TargetTier::Fast`] targets and lands it into
     /// the optimistic pending batch if it passes.
+    ///
+    /// Never blocks behind an in-flight [`OptimisticLandPipeline::flush_heavy_batch`] evaluation.
     ///
     /// Rejects immediately (`CandidateGateOutcome::RejectedFastGate`) if any affected `Fast`
     /// target fails without advancing `optimistic_head_tree` or appending to the pending batch.
@@ -390,9 +423,15 @@ impl OptimisticLandPipeline {
         &self,
         candidate: BatchCommit,
     ) -> Result<CandidateGateOutcome, QueueError> {
-        let _op_guard = self.op_lock.lock().await;
+        let _submit_guard = self.submit_lock.lock().await;
 
-        let expected_parent = self.optimistic_head_tree();
+        let (expected_parent, opt_graph) = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                guard.public.optimistic_head_tree,
+                Arc::clone(&guard.optimistic_graph),
+            )
+        };
         if candidate.parent_tree != expected_parent {
             return Err(QueueError::ParentMismatch {
                 expected: expected_parent,
@@ -401,20 +440,15 @@ impl OptimisticLandPipeline {
         }
 
         let mut lookup = CasObjectLookup::new();
-        lookup
-            .preload_trees(self.cas.as_ref(), candidate.parent_tree)
-            .await?;
-        lookup
-            .preload_trees(self.cas.as_ref(), candidate.tree_id)
-            .await?;
-
-        let pruner = make_pruner(self.graph.as_ref(), self.config.config_path.as_ref());
-        let plan = pruner.prune_trees(
+        let (effective_graph, plan) = resolve_graph_and_prune(
+            self.cas.as_ref(),
+            &mut lookup,
             Some(&candidate.parent_tree),
             &candidate.tree_id,
-            &lookup,
-            &lookup,
-        )?;
+            &opt_graph,
+            self.config.config_path.as_ref(),
+        )
+        .await?;
         let fast_targets: Vec<TargetSpec> = plan
             .targets_for_tier(TargetTier::Fast)
             .into_iter()
@@ -422,7 +456,7 @@ impl OptimisticLandPipeline {
             .collect();
         let checked_targets: Vec<String> = fast_targets.iter().map(|s| s.name.clone()).collect();
 
-        let run_cfg = self.target_run_config();
+        let run_cfg = self.target_run_config(effective_graph.as_ref());
         let eval = evaluate_commit_targets(
             &run_cfg,
             &mut lookup,
@@ -443,7 +477,7 @@ impl OptimisticLandPipeline {
         }
 
         let changeset_id = candidate.changeset_id;
-        let queue_position = self.push_optimistic_commit(candidate);
+        let queue_position = self.push_optimistic_commit(candidate, effective_graph);
 
         Ok(CandidateGateOutcome::OptimisticallyLanded {
             changeset_id,
@@ -457,39 +491,77 @@ impl OptimisticLandPipeline {
     /// [`TargetTier::Heavy`] targets, retrying flaky failures, and bisecting + 3-way reverting any
     /// persistent culprit commit.
     ///
+    /// Snapshots and drains the pending batch under a short mutex so heavy evaluation and
+    /// bisection run unlocked without blocking concurrent
+    /// [`OptimisticLandPipeline::submit_candidate`] calls, then reconciles state cleanly under a
+    /// short lock.
+    ///
     /// # Errors
     ///
     /// Returns [`QueueError`] on CAS, Merkle pruning, action cache, worker execution, bisection,
     /// or revert persistence failures.
     pub async fn flush_heavy_batch(&self) -> Result<BatchOutcome, QueueError> {
-        let _op_guard = self.op_lock.lock().await;
+        let _flush_guard = self.flush_lock.lock().await;
 
-        let snapshot = self.state_snapshot();
-        if snapshot.pending_batch.is_empty() {
-            return Ok(BatchOutcome {
-                batch_seq: 0,
-                base_tree: snapshot.confirmed_tree,
-                confirmed_tree: snapshot.confirmed_tree,
-                commits_flushed: 0,
-                checked_targets: Vec::new(),
-                cache_hits: 0,
-                status: BatchStatus::Empty,
-            });
+        let (batch_seq, base_tree, base_graph, pending, flushed_tail_tree) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.public.pending_batch.is_empty() {
+                return Ok(BatchOutcome {
+                    batch_seq: 0,
+                    base_tree: guard.public.confirmed_tree,
+                    confirmed_tree: guard.public.confirmed_tree,
+                    commits_flushed: 0,
+                    checked_targets: Vec::new(),
+                    cache_hits: 0,
+                    status: BatchStatus::Empty,
+                });
+            }
+            let next_seq = guard.public.batch_seq.saturating_add(1);
+            let confirmed = guard.public.confirmed_tree;
+            let confirmed_graph = Arc::clone(&guard.confirmed_graph);
+            let drained = std::mem::take(&mut guard.public.pending_batch);
+            let tail = drained.last().map_or(confirmed, |c| c.tree_id);
+            (next_seq, confirmed, confirmed_graph, drained, tail)
+        };
+
+        let result = self
+            .run_flushed_batch(
+                batch_seq,
+                base_tree,
+                &base_graph,
+                &pending,
+                flushed_tail_tree,
+            )
+            .await;
+        if result.is_err() {
+            let _submit_guard = self.submit_lock.lock().await;
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let concurrent = std::mem::take(&mut guard.public.pending_batch);
+            let mut restored = pending;
+            restored.extend(concurrent);
+            guard.public.pending_batch = restored;
         }
+        result
+    }
 
-        let batch_seq = snapshot.batch_seq.saturating_add(1);
-        let base_tree = snapshot.confirmed_tree;
-        let pending = snapshot.pending_batch;
-        let batch_head_tree = pending.last().map_or(base_tree, |commit| commit.tree_id);
-
+    async fn run_flushed_batch(
+        &self,
+        batch_seq: u64,
+        base_tree: TreeId,
+        base_graph: &Arc<TargetGraph>,
+        pending: &[BatchCommit],
+        batch_head_tree: TreeId,
+    ) -> Result<BatchOutcome, QueueError> {
         let mut lookup = CasObjectLookup::new();
-        lookup.preload_trees(self.cas.as_ref(), base_tree).await?;
-        lookup
-            .preload_trees(self.cas.as_ref(), batch_head_tree)
-            .await?;
-
-        let pruner = make_pruner(self.graph.as_ref(), self.config.config_path.as_ref());
-        let plan = pruner.prune_trees(Some(&base_tree), &batch_head_tree, &lookup, &lookup)?;
+        let (batch_graph, plan) = resolve_graph_and_prune(
+            self.cas.as_ref(),
+            &mut lookup,
+            Some(&base_tree),
+            &batch_head_tree,
+            base_graph,
+            self.config.config_path.as_ref(),
+        )
+        .await?;
         let heavy_targets: Vec<TargetSpec> = plan
             .targets_for_tier(TargetTier::Heavy)
             .into_iter()
@@ -497,7 +569,7 @@ impl OptimisticLandPipeline {
             .collect();
         let checked_targets: Vec<String> = heavy_targets.iter().map(|s| s.name.clone()).collect();
 
-        let run_cfg = self.target_run_config();
+        let run_cfg = self.target_run_config(batch_graph.as_ref());
         let eval = evaluate_commit_targets(
             &run_cfg,
             &mut lookup,
@@ -509,7 +581,13 @@ impl OptimisticLandPipeline {
         .await?;
 
         if eval.failed_targets.is_empty() {
-            self.finish_passing_batch(batch_seq, batch_head_tree);
+            self.reconcile_flushed_state(
+                batch_seq,
+                batch_head_tree,
+                batch_head_tree,
+                Arc::clone(&batch_graph),
+            )
+            .await?;
             let status = if eval.retries_used == 0 {
                 BatchStatus::Passed
             } else {
@@ -531,8 +609,10 @@ impl OptimisticLandPipeline {
         self.recover_failing_batch(
             batch_seq,
             base_tree,
+            base_graph,
+            &batch_graph,
             batch_head_tree,
-            &pending,
+            pending,
             checked_targets,
             eval.cache_hits,
             eval.failed_targets,
@@ -546,6 +626,8 @@ impl OptimisticLandPipeline {
         &self,
         batch_seq: u64,
         base_tree: TreeId,
+        base_graph: &Arc<TargetGraph>,
+        batch_graph: &Arc<TargetGraph>,
         batch_head_tree: TreeId,
         pending: &[BatchCommit],
         checked_targets: Vec<String>,
@@ -558,25 +640,66 @@ impl OptimisticLandPipeline {
             .with_default_env(self.config.default_env.clone())
             .with_default_timeout(self.config.default_timeout)
             .with_config_path(self.config.config_path.clone())
-            .with_head_confirmed_failing(true);
+            .with_head_confirmed_failing(true)
+            .with_max_flaky_retries(self.config.max_flaky_retries)
+            .with_trust_tier(CacheTrustTier::Main);
 
-        let bisect_report = self.bisect_engine.bisect(&bisect_req).await?;
+        let bisect_report = self
+            .bisect_engine
+            .bisect_with_graph(&bisect_req, batch_graph)
+            .await?;
         let revert_plan =
             RevertPlan::from_batch(pending, bisect_report.culprit_index, batch_head_tree)?;
         let revert_outcome = self.bisect_engine.apply_revert_plan(&revert_plan).await?;
 
-        let (clean_post_revert_verified, new_confirmed) = match &revert_outcome {
+        let (clean_post_revert_verified, new_confirmed, new_confirmed_graph) = match &revert_outcome
+        {
             RevertOutcome::Applied { revert_tree, .. } => {
-                let verified = self
-                    .verify_post_revert(base_tree, *revert_tree, &failed_targets, lookup)
-                    .await?;
-                let confirmed = if verified { *revert_tree } else { base_tree };
-                (verified, confirmed)
+                if let Some(verified_graph) = self
+                    .verify_post_revert(
+                        base_tree,
+                        *revert_tree,
+                        base_graph,
+                        &failed_targets,
+                        lookup,
+                    )
+                    .await?
+                {
+                    (true, *revert_tree, verified_graph)
+                } else {
+                    let (prefix_tree, prefix_graph) = self
+                        .find_maximal_passing_prefix(
+                            base_tree,
+                            base_graph,
+                            &pending[..bisect_report.culprit_index],
+                            &failed_targets,
+                            lookup,
+                        )
+                        .await?;
+                    (false, prefix_tree, prefix_graph)
+                }
             }
-            RevertOutcome::Conflict { .. } => (false, base_tree),
+            RevertOutcome::Conflict { .. } => {
+                let (prefix_tree, prefix_graph) = self
+                    .find_maximal_passing_prefix(
+                        base_tree,
+                        base_graph,
+                        &pending[..bisect_report.culprit_index],
+                        &failed_targets,
+                        lookup,
+                    )
+                    .await?;
+                (false, prefix_tree, prefix_graph)
+            }
         };
 
-        self.finish_reverted_batch(batch_seq, new_confirmed);
+        self.reconcile_flushed_state(
+            batch_seq,
+            batch_head_tree,
+            new_confirmed,
+            new_confirmed_graph,
+        )
+        .await?;
 
         Ok(BatchOutcome {
             batch_seq,
@@ -593,35 +716,102 @@ impl OptimisticLandPipeline {
         })
     }
 
+    async fn find_maximal_passing_prefix(
+        &self,
+        base_tree: TreeId,
+        base_graph: &Arc<TargetGraph>,
+        prefix_commits: &[BatchCommit],
+        previously_failed: &[String],
+        lookup: &mut CasObjectLookup,
+    ) -> Result<(TreeId, Arc<TargetGraph>), QueueError> {
+        if prefix_commits.is_empty() {
+            return Ok((base_tree, Arc::clone(base_graph)));
+        }
+
+        let full_len = prefix_commits.len();
+        if let Some(full_graph) = self
+            .verify_post_revert(
+                base_tree,
+                prefix_commits[full_len - 1].tree_id,
+                base_graph,
+                previously_failed,
+                lookup,
+            )
+            .await?
+        {
+            return Ok((prefix_commits[full_len - 1].tree_id, full_graph));
+        }
+
+        // At least one commit inside `prefix_commits` failed another target; binary-search
+        // `[0..full_len - 1]` to preserve the longest passing prefix.
+        let mut lo = 0usize;
+        let mut hi = full_len - 1;
+        let mut best_graph = Arc::clone(base_graph);
+
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if let Some(mid_graph) = self
+                .verify_post_revert(
+                    base_tree,
+                    prefix_commits[mid - 1].tree_id,
+                    base_graph,
+                    previously_failed,
+                    lookup,
+                )
+                .await?
+            {
+                lo = mid;
+                best_graph = mid_graph;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        let confirmed = if lo == 0 {
+            base_tree
+        } else {
+            prefix_commits[lo - 1].tree_id
+        };
+        Ok((confirmed, best_graph))
+    }
+
     async fn verify_post_revert(
         &self,
         base_tree: TreeId,
         revert_tree: TreeId,
+        base_graph: &Arc<TargetGraph>,
         previously_failed: &[String],
         lookup: &mut CasObjectLookup,
-    ) -> Result<bool, QueueError> {
-        lookup.preload_trees(self.cas.as_ref(), revert_tree).await?;
-        let pruner = make_pruner(self.graph.as_ref(), self.config.config_path.as_ref());
-        let post_plan = pruner.prune_trees(Some(&base_tree), &revert_tree, lookup, lookup)?;
+    ) -> Result<Option<Arc<TargetGraph>>, QueueError> {
+        let (post_graph, post_plan) = resolve_graph_and_prune(
+            self.cas.as_ref(),
+            lookup,
+            Some(&base_tree),
+            &revert_tree,
+            base_graph,
+            self.config.config_path.as_ref(),
+        )
+        .await?;
 
         let mut target_names: BTreeSet<String> = post_plan
-            .targets_for_tier(TargetTier::Heavy)
-            .into_iter()
+            .affected_targets
+            .iter()
             .map(|spec| spec.name.clone())
             .collect();
         for name in previously_failed {
-            target_names.insert(name.clone());
+            if post_graph.contains(name) {
+                target_names.insert(name.clone());
+            }
         }
 
-        let verify_targets: Vec<TargetSpec> = self
-            .graph
+        let verify_targets: Vec<TargetSpec> = post_graph
             .topo_order()
             .into_iter()
             .filter(|spec| target_names.contains(&spec.name))
             .cloned()
             .collect();
 
-        let run_cfg = self.target_run_config();
+        let run_cfg = self.target_run_config(post_graph.as_ref());
         let eval = evaluate_commit_targets(
             &run_cfg,
             lookup,
@@ -632,12 +822,116 @@ impl OptimisticLandPipeline {
         )
         .await?;
 
-        Ok(eval.failed_targets.is_empty())
+        if eval.failed_targets.is_empty() {
+            Ok(Some(post_graph))
+        } else {
+            Ok(None)
+        }
     }
 
-    fn target_run_config(&self) -> TargetRunConfig<'_> {
+    async fn reconcile_flushed_state(
+        &self,
+        batch_seq: u64,
+        flushed_tail_tree: TreeId,
+        new_confirmed: TreeId,
+        new_confirmed_graph: Arc<TargetGraph>,
+    ) -> Result<(), QueueError> {
+        let _submit_guard = self.submit_lock.lock().await;
+
+        let concurrent = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.public.batch_seq = batch_seq;
+            guard.public.confirmed_tree = new_confirmed;
+            guard.confirmed_graph = Arc::clone(&new_confirmed_graph);
+            if new_confirmed == flushed_tail_tree {
+                return Ok(());
+            }
+            if guard.public.pending_batch.is_empty() {
+                guard.public.optimistic_head_tree = new_confirmed;
+                guard.optimistic_graph = new_confirmed_graph;
+                return Ok(());
+            }
+            std::mem::take(&mut guard.public.pending_batch)
+        };
+
+        let mut curr_tree = new_confirmed;
+        let mut curr_graph = new_confirmed_graph;
+        let mut rebased = Vec::with_capacity(concurrent.len());
+        let mut lookup = CasObjectLookup::new();
+
+        for mut commit in concurrent {
+            let base_snap = lookup
+                .load_tree_dag(self.cas.as_ref(), commit.parent_tree)
+                .await?;
+            let ours_snap = lookup.load_tree_dag(self.cas.as_ref(), curr_tree).await?;
+            let theirs_snap = lookup
+                .load_tree_dag(self.cas.as_ref(), commit.tree_id)
+                .await?;
+            lookup
+                .load_blobs_for_merge(self.cas.as_ref(), &base_snap, &ours_snap, &theirs_snap)
+                .await?;
+
+            let TreeMergeOutcome::Clean {
+                snapshot,
+                merged_blobs,
+            } = merge_trees(&base_snap, &ours_snap, &theirs_snap, &lookup)?
+            else {
+                break;
+            };
+
+            for bytes in merged_blobs.into_values() {
+                let _ = self.cas.put_blob(&bytes).await?;
+            }
+            for tree in snapshot.trees.values() {
+                let _ = self.cas.put_tree(tree).await?;
+            }
+
+            let rebased_tree = snapshot.root;
+            let (next_graph, plan) = resolve_graph_and_prune(
+                self.cas.as_ref(),
+                &mut lookup,
+                Some(&curr_tree),
+                &rebased_tree,
+                &curr_graph,
+                self.config.config_path.as_ref(),
+            )
+            .await?;
+            let fast_targets: Vec<TargetSpec> = plan
+                .targets_for_tier(TargetTier::Fast)
+                .into_iter()
+                .cloned()
+                .collect();
+            let run_cfg = self.target_run_config(next_graph.as_ref());
+            let eval = evaluate_commit_targets(
+                &run_cfg,
+                &mut lookup,
+                rebased_tree,
+                &fast_targets,
+                self.config.max_fast_retries,
+                true,
+            )
+            .await?;
+            if !eval.failed_targets.is_empty() {
+                break;
+            }
+
+            commit.parent_tree = curr_tree;
+            commit.tree_id = rebased_tree;
+            curr_tree = rebased_tree;
+            curr_graph = next_graph;
+            rebased.push(commit);
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.public.optimistic_head_tree = curr_tree;
+        guard.optimistic_graph = curr_graph;
+        guard.public.pending_batch = rebased;
+        Ok(())
+    }
+
+    fn target_run_config<'a>(&'a self, graph: &'a TargetGraph) -> TargetRunConfig<'a> {
         TargetRunConfig {
-            graph: self.graph.as_ref(),
+            graph,
             action_cache: &self.action_cache,
             worker_pool: &self.worker_pool,
             cas: self.cas.as_ref(),
@@ -645,30 +939,21 @@ impl OptimisticLandPipeline {
             default_env: &self.config.default_env,
             default_timeout: self.config.default_timeout,
             config_path: self.config.config_path.as_ref(),
+            max_flaky_retries: self.config.max_flaky_retries,
+            trust_tier: CacheTrustTier::Main,
         }
     }
 
-    fn push_optimistic_commit(&self, candidate: BatchCommit) -> usize {
+    fn push_optimistic_commit(
+        &self,
+        candidate: BatchCommit,
+        optimistic_graph: Arc<TargetGraph>,
+    ) -> usize {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.optimistic_head_tree = candidate.tree_id;
-        guard.pending_batch.push(candidate);
-        guard.pending_batch.len()
-    }
-
-    fn finish_passing_batch(&self, batch_seq: u64, confirmed_tree: TreeId) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.batch_seq = batch_seq;
-        guard.confirmed_tree = confirmed_tree;
-        guard.optimistic_head_tree = confirmed_tree;
-        guard.pending_batch.clear();
-    }
-
-    fn finish_reverted_batch(&self, batch_seq: u64, confirmed_tree: TreeId) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.batch_seq = batch_seq;
-        guard.confirmed_tree = confirmed_tree;
-        guard.optimistic_head_tree = confirmed_tree;
-        guard.pending_batch.clear();
+        guard.public.optimistic_head_tree = candidate.tree_id;
+        guard.optimistic_graph = optimistic_graph;
+        guard.public.pending_batch.push(candidate);
+        guard.public.pending_batch.len()
     }
 }
 

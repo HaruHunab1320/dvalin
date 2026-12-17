@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::action_cache::{ActionCache, ActionKey, ActionResult, CacheTrustTier, ExecutionRecord};
 use crate::sandbox::{
     CancelController, CancelToken, Result, SandboxCommandSpec, SandboxConfig, SandboxOutput,
     SandboxRunner, WorkerError,
@@ -72,6 +73,20 @@ impl Default for WorkerPoolConfig {
     }
 }
 
+/// Output-capture hook attached to a [`WorkerJob`] to archive declared workspace outputs and
+/// publish an [`ActionResult`] before ephemeral `CoW` workspace destruction.
+#[derive(Clone, Debug)]
+pub struct WorkerOutputCapture {
+    /// Target [`ActionCache`] receiving staged artifacts and cache index publication.
+    pub cache: ActionCache,
+    /// Deterministic action cache key computed for this job execution.
+    pub action_key: ActionKey,
+    /// Trust tier (`Main` or `PullRequest`) isolating cache index writes.
+    pub trust_tier: CacheTrustTier,
+    /// Declared workspace-relative output paths or glob patterns captured prior to cleanup.
+    pub declared_outputs: Vec<String>,
+}
+
 /// Single CI target execution job submitted to [`WarmWorkerPool`].
 ///
 /// # Examples
@@ -89,7 +104,7 @@ impl Default for WorkerPoolConfig {
 /// assert_eq!(job.timeout, Some(Duration::from_secs(30)));
 /// # Ok::<(), dvalin_core::DvalinError>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerJob {
     /// Unique identifier for this job invocation.
     pub job_id: String,
@@ -101,13 +116,31 @@ pub struct WorkerJob {
     pub tree_id: TreeId,
     /// Command argv (`command[0]` is executable program, remaining elements are arguments).
     pub command: Vec<String>,
-    /// Additional host environment variable names permitted for this job.
+    /// Requested host environment variable names permitted for this job (intersected with operator ceiling).
     pub env_allowlist: Vec<String>,
-    /// Explicit environment variables injected into this job (overrides allowlist and pool defaults).
+    /// Explicit environment variables requested for this job (filtered by operator ceiling when configured).
     pub extra_env: BTreeMap<String, String>,
     /// Optional job-specific timeout overriding [`WorkerPoolConfig::default_sandbox`].
     pub timeout: Option<Duration>,
+    /// Optional output-capture hook archiving declared outputs before workspace destruction.
+    #[serde(skip)]
+    pub capture_cache: Option<WorkerOutputCapture>,
 }
+
+impl PartialEq for WorkerJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.job_id == other.job_id
+            && self.target_name == other.target_name
+            && self.repo_id == other.repo_id
+            && self.tree_id == other.tree_id
+            && self.command == other.command
+            && self.env_allowlist == other.env_allowlist
+            && self.extra_env == other.extra_env
+            && self.timeout == other.timeout
+    }
+}
+
+impl Eq for WorkerJob {}
 
 impl WorkerJob {
     /// Constructs a [`WorkerJob`] with empty per-job environment allowlist/overrides and no timeout override.
@@ -128,6 +161,7 @@ impl WorkerJob {
             env_allowlist: Vec::new(),
             extra_env: BTreeMap::new(),
             timeout: None,
+            capture_cache: None,
         }
     }
 
@@ -149,6 +183,14 @@ impl WorkerJob {
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Attaches output archiving and trust-tiered [`ActionCache`] publication prior to
+    /// workspace destruction.
+    #[must_use]
+    pub fn with_output_capture(mut self, capture: WorkerOutputCapture) -> Self {
+        self.capture_cache = Some(capture);
         self
     }
 }
@@ -251,6 +293,10 @@ pub struct WorkerJobResult {
     pub duration_ms: u64,
     /// `true` if the ephemeral `CoW` workspace was destroyed cleanly.
     pub workspace_cleaned: bool,
+    /// Action cache result archived before workspace destruction when output capture was enabled
+    /// and execution + cleanup succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_result: Option<ActionResult>,
 }
 
 impl WorkerJobResult {
@@ -603,17 +649,59 @@ impl WarmWorkerPool {
             Err(err) => Err(err),
         };
 
-        let final_result = self.finalize_run_and_emit(&job, run_result).await;
+        let staged_capture = stage_job_capture(&job, &handle.root_path, &run_result).await;
+        let (final_result, staged_opt) = self
+            .finalize_run_with_capture(&job, run_result, staged_capture)
+            .await;
+
         let workspace_cleaned = self
             .destroy_workspace_and_emit(&job.job_id, &workspace_id)
             .await;
 
         drop(permit);
 
-        final_result.map(|mut res| {
-            res.workspace_cleaned = workspace_cleaned;
-            res
-        })
+        let mut res = final_result?;
+        res.workspace_cleaned = workspace_cleaned;
+
+        if let (Some(capture), Some(staged)) = (job.capture_cache.as_ref(), staged_opt)
+            && workspace_cleaned
+        {
+            capture
+                .cache
+                .publish_result(&staged, capture.trust_tier)
+                .await?;
+            res.cached_result = Some(staged);
+        }
+
+        Ok(res)
+    }
+
+    async fn finalize_run_with_capture(
+        &self,
+        job: &WorkerJob,
+        run_result: Result<SandboxOutput>,
+        staged_capture: Option<Result<ActionResult>>,
+    ) -> (Result<WorkerJobResult>, Option<ActionResult>) {
+        match staged_capture {
+            Some(Ok(staged)) => (
+                self.finalize_run_and_emit(job, run_result).await,
+                Some(staged),
+            ),
+            Some(Err(err)) => {
+                let duration_ms = run_result.as_ref().map_or(0, |out| out.duration_ms);
+                self.emit_event(WorkerEvent::JobFailed {
+                    job_id: job.job_id.clone(),
+                    target_name: job.target_name.clone(),
+                    exit_code: None,
+                    timed_out: false,
+                    reason: err.to_string(),
+                    duration_ms,
+                })
+                .await;
+                (Err(err), None)
+            }
+            None => (self.finalize_run_and_emit(job, run_result).await, None),
+        }
     }
 
     async fn acquire_job_permit(
@@ -782,6 +870,7 @@ impl WarmWorkerPool {
             cancelled: output.cancelled,
             duration_ms: output.duration_ms,
             workspace_cleaned: false,
+            cached_result: None,
         })
     }
 
@@ -876,18 +965,67 @@ fn validate_job(job: &WorkerJob) -> Result<()> {
     Ok(())
 }
 
+async fn stage_job_capture(
+    job: &WorkerJob,
+    workspace_root: &str,
+    run_result: &Result<SandboxOutput>,
+) -> Option<Result<ActionResult>> {
+    let capture = job.capture_cache.as_ref()?;
+    let Ok(output) = run_result else {
+        return None;
+    };
+    if output.exit_code != Some(0) || output.timed_out || output.cancelled {
+        return None;
+    }
+    let record = ExecutionRecord::new(
+        capture.action_key,
+        0,
+        &output.stdout,
+        &output.stderr,
+        Path::new(workspace_root),
+        &capture.declared_outputs,
+        output.duration_ms,
+    );
+    Some(
+        capture
+            .cache
+            .stage_execution(record)
+            .await
+            .map_err(WorkerError::from),
+    )
+}
+
 fn merge_sandbox_config(base: &SandboxConfig, job: &WorkerJob) -> SandboxConfig {
-    let mut allowlist = Vec::with_capacity(base.env_allowlist.len() + job.env_allowlist.len());
+    let ceiling: &[String] = base
+        .env_ceiling_allowlist
+        .as_deref()
+        .unwrap_or(&base.env_allowlist);
+    let ceiling_set: BTreeSet<&str> = ceiling.iter().map(String::as_str).collect();
+
+    let mut allowlist = Vec::with_capacity(job.env_allowlist.len().min(ceiling.len()));
     let mut seen = BTreeSet::new();
-    for key in base.env_allowlist.iter().chain(job.env_allowlist.iter()) {
-        if seen.insert(key.as_str()) {
+    for key in &job.env_allowlist {
+        if ceiling_set.contains(key.as_str()) && seen.insert(key.as_str()) {
             allowlist.push(key.clone());
         }
     }
 
     let mut extra_env = base.extra_env.clone();
-    for (k, v) in &job.extra_env {
-        extra_env.insert(k.clone(), v.clone());
+    match &base.env_ceiling_allowlist {
+        Some(explicit_ceiling) => {
+            let explicit_set: BTreeSet<&str> =
+                explicit_ceiling.iter().map(String::as_str).collect();
+            for (k, v) in &job.extra_env {
+                if explicit_set.contains(k.as_str()) {
+                    extra_env.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        None => {
+            for (k, v) in &job.extra_env {
+                extra_env.insert(k.clone(), v.clone());
+            }
+        }
     }
 
     SandboxConfig {
@@ -897,6 +1035,8 @@ fn merge_sandbox_config(base: &SandboxConfig, job: &WorkerJob) -> SandboxConfig 
         max_memory_bytes: base.max_memory_bytes,
         cpu_quota_percent: base.cpu_quota_percent,
         isolation: base.isolation,
+        require_isolation: base.require_isolation,
+        env_ceiling_allowlist: base.env_ceiling_allowlist.clone(),
     }
 }
 
@@ -952,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_sandbox_config_dedups_allowlist_and_overrides_env_and_timeout() -> TestResult {
+    fn merge_sandbox_config_intersects_ceiling_and_overrides_env_and_timeout() -> TestResult {
         let base = SandboxConfig::new(Duration::from_secs(30))
             .with_env_allowlist(vec!["PATH".to_owned(), "HOME".to_owned()])
             .with_extra_env(BTreeMap::from([
@@ -968,19 +1108,56 @@ mod tests {
             TreeId::hash_canonical(b"empty"),
             vec!["/bin/true".to_owned()],
         )
-        .with_env_allowlist(vec!["HOME".to_owned(), "USER".to_owned()])
+        .with_env_allowlist(vec![
+            "HOME".to_owned(),
+            "USER".to_owned(),
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+        ])
         .with_extra_env(BTreeMap::from([("A".to_owned(), "override".to_owned())]))
         .with_timeout(Duration::from_secs(5));
 
         let merged = merge_sandbox_config(&base, &job);
         assert_eq!(merged.timeout, Duration::from_secs(5));
-        assert_eq!(merged.env_allowlist, vec!["PATH", "HOME", "USER"]);
+        assert_eq!(merged.env_allowlist, vec!["HOME"]);
         assert_eq!(
             merged.extra_env.get("A").map(String::as_str),
             Some("override")
         );
         assert_eq!(merged.extra_env.get("B").map(String::as_str), Some("keep"));
         assert_eq!(merged.max_memory_bytes, Some(1024));
+
+        let strict_base = SandboxConfig::new(Duration::from_secs(30))
+            .with_env_ceiling_allowlist(Some(vec!["PATH".to_owned(), "HOME".to_owned()]))
+            .with_extra_env(BTreeMap::from([(
+                "OPERATOR_ONLY".to_owned(),
+                "1".to_owned(),
+            )]));
+        let untrusted_job = WorkerJob::new(
+            "j2",
+            "//t:untrusted",
+            RepoId::parse("dvalin")?,
+            TreeId::hash_canonical(b"empty"),
+            vec!["/bin/true".to_owned()],
+        )
+        .with_env_allowlist(vec!["HOME".to_owned(), "DVALIN_TEST_SECRET".to_owned()])
+        .with_extra_env(BTreeMap::from([
+            ("HOME".to_owned(), "/tmp/ws".to_owned()),
+            ("DVALIN_TEST_SECRET".to_owned(), "bypass".to_owned()),
+        ]));
+        let strict_merged = merge_sandbox_config(&strict_base, &untrusted_job);
+        assert_eq!(strict_merged.env_allowlist, vec!["HOME"]);
+        assert_eq!(
+            strict_merged
+                .extra_env
+                .get("OPERATOR_ONLY")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            strict_merged.extra_env.get("HOME").map(String::as_str),
+            Some("/tmp/ws")
+        );
+        assert!(!strict_merged.extra_env.contains_key("DVALIN_TEST_SECRET"));
         Ok(())
     }
 }

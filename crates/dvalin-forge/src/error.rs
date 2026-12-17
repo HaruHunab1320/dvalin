@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::action_cache::ActionCacheError;
 use crate::bisect::BisectError;
+use crate::dispatcher::DispatcherError;
 use crate::hooks::HookError;
 use crate::queue::QueueError;
 use crate::sandbox::WorkerError;
@@ -114,6 +115,10 @@ pub enum ForgeError {
     /// Agent integration hook dispatch or validation error.
     #[error(transparent)]
     Hook(#[from] HookError),
+
+    /// Worker coordinator dispatch, queue polling, or CAS synchronization error.
+    #[error(transparent)]
+    Dispatcher(Box<DispatcherError>),
 }
 
 impl From<BisectError> for ForgeError {

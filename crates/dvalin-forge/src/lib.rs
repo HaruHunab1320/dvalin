@@ -2,6 +2,7 @@
 
 pub mod action_cache;
 pub mod bisect;
+pub mod dispatcher;
 pub mod error;
 pub mod graph;
 pub mod hooks;
@@ -12,11 +13,18 @@ pub mod worker;
 
 pub use action_cache::{
     ActionCache, ActionCacheError, ActionCacheStats, ActionKey, ActionKeyInput, ActionResult,
-    ArchivedArtifact, ExecutionRecord, HydrationStats,
+    ArchivedArtifact, CacheTrustTier, ExecutionRecord, HydrationStats,
 };
 pub use bisect::{
     BatchCommit, BisectEngine, BisectError, BisectReport, BisectRequest, BisectStep,
     CasObjectLookup, RevertOutcome, RevertPlan,
+};
+pub use dispatcher::{
+    CoordinatorClient, CoordinatorClientConfig, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_JOB_LEASE_SECS,
+    DEFAULT_OPERATOR_ENV_CEILING, DEFAULT_WORKER_POLL_INTERVAL, DispatchSource, DispatcherError,
+    JobDispatchReport, LocalFileQueue, WorkerDispatcher, WorkerDispatcherConfig,
+    filter_safe_host_env, is_dangerous_env_key, load_token_from_file, parse_token_material,
+    sanitize_env_ceiling,
 };
 pub use error::{ForgeError, Result};
 pub use graph::{
@@ -28,8 +36,8 @@ pub use hooks::{
     DEFAULT_HOOK_MAX_RETRIES, DEFAULT_HOOK_RETRY_BACKOFF, DEFAULT_HOOK_TIMEOUT,
     DEFAULT_MAX_HOOK_RESPONSE_BYTES, FailureTriageHookPayload, FailureTriageHookResponse,
     FallbackDisposition, HOOK_SCHEMA_VERSION, HookDispatcher, HookError, HookKind, HookOutcome,
-    HookPolicy, HookTransport, PAYLOAD_FILE_ARG_PLACEHOLDER, PAYLOAD_FILE_ENV_VAR,
-    ProposedFilePatch, TriageDisposition,
+    HookPolicy, HookTransport, MAX_HOOK_RESPONSE_BYTES, MAX_HOOK_RETRIES,
+    PAYLOAD_FILE_ARG_PLACEHOLDER, PAYLOAD_FILE_ENV_VAR, ProposedFilePatch, TriageDisposition,
 };
 pub use prune::{AffectedPruner, PrunePlan, compute_target_digest, hash_to_blob_id};
 pub use queue::{
@@ -42,5 +50,6 @@ pub use sandbox::{
     SandboxOutput, SandboxRunner, WorkerError,
 };
 pub use worker::{
-    BatchHandle, WarmWorkerPool, WorkerEvent, WorkerJob, WorkerJobResult, WorkerPoolConfig,
+    BatchHandle, WarmWorkerPool, WorkerEvent, WorkerJob, WorkerJobResult, WorkerOutputCapture,
+    WorkerPoolConfig,
 };

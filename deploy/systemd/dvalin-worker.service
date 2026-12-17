@@ -6,16 +6,22 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=dvalin
-Group=dvalin
-WorkingDirectory=/var/lib/dvalin
-StateDirectory=dvalin
+User=dvalin-worker
+Group=dvalin-worker
+WorkingDirectory=/var/lib/dvalin-worker
+StateDirectory=dvalin-worker
+ConfigurationDirectory=dvalin-worker
 Environment=RUST_LOG=info
 ExecStart=/usr/local/bin/dvalin-worker \
-    --cas-dir /var/lib/dvalin/cas \
-    --cache-dir /var/lib/dvalin/cache \
-    --workspaces-dir /var/lib/dvalin/workspaces \
-    --concurrency 8
+    --server https://127.0.0.1:8443 \
+    --token-file /etc/dvalin-worker/worker.token \
+    --ca-cert /etc/dvalin/dvalind.crt.pem \
+    --cas-dir /var/lib/dvalin-worker/cas \
+    --cache-dir /var/lib/dvalin-worker/cache \
+    --workspaces-dir /var/lib/dvalin-worker/workspaces \
+    --concurrency 8 \
+    --env-ceiling PATH,HOME,LANG,LC_ALL,RUSTUP_HOME,CARGO_HOME \
+    --require-isolation
 
 # cgroups v2 delegation so sandboxed build/test workers can enforce per-action limits
 Delegate=yes
@@ -32,7 +38,7 @@ KillSignal=SIGINT
 LimitNOFILE=65536
 LimitCORE=0
 
-# Systemd sandboxing & privilege hardening
+# Systemd sandboxing & privilege separation from dvalind state/keys
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -49,7 +55,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 UMask=0077
-ReadWritePaths=/var/lib/dvalin
+ReadWritePaths=/var/lib/dvalin-worker
+ReadOnlyPaths=/etc/dvalin-worker /etc/dvalin/dvalind.crt.pem
+InaccessiblePaths=/var/lib/dvalin /etc/dvalin/keys /etc/dvalin/tls
 
 [Install]
 WantedBy=multi-user.target

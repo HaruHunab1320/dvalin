@@ -93,6 +93,10 @@ pub enum WorkerError {
     #[error("CAS error: {0}")]
     Cas(#[from] DvalinError),
 
+    /// Recording or capturing outputs into the Action Cache failed.
+    #[error("action cache error: {0}")]
+    ActionCache(#[from] crate::action_cache::ActionCacheError),
+
     /// Internal worker task or event channel failed.
     #[error("worker channel/task error: {0}")]
     Channel(String),
@@ -163,6 +167,14 @@ pub struct SandboxConfig {
     pub cpu_quota_percent: Option<u32>,
     /// Requested sandbox isolation mode.
     pub isolation: SandboxIsolation,
+    /// When `true`, forbids silent fallback to [`SandboxIsolation::HostProcess`] if namespace or
+    /// `cgroups v2` confinement fails.
+    #[serde(default)]
+    pub require_isolation: bool,
+    /// Optional operator-enforced environment allowlist ceiling intersected with per-job
+    /// allowlists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_ceiling_allowlist: Option<Vec<String>>,
 }
 
 impl SandboxConfig {
@@ -177,6 +189,8 @@ impl SandboxConfig {
             max_memory_bytes: None,
             cpu_quota_percent: None,
             isolation: SandboxIsolation::platform_default(),
+            require_isolation: false,
+            env_ceiling_allowlist: None,
         }
     }
 
@@ -219,6 +233,21 @@ impl SandboxConfig {
     #[must_use]
     pub const fn with_isolation(mut self, isolation: SandboxIsolation) -> Self {
         self.isolation = isolation;
+        self
+    }
+
+    /// Controls whether isolation setup failures fail closed instead of falling back to
+    /// [`SandboxIsolation::HostProcess`].
+    #[must_use]
+    pub const fn with_require_isolation(mut self, require_isolation: bool) -> Self {
+        self.require_isolation = require_isolation;
+        self
+    }
+
+    /// Sets an operator-enforced environment allowlist ceiling intersected with job allowlists.
+    #[must_use]
+    pub fn with_env_ceiling_allowlist(mut self, ceiling: Option<Vec<String>>) -> Self {
+        self.env_ceiling_allowlist = ceiling;
         self
     }
 }
@@ -485,7 +514,7 @@ impl SandboxRunner {
         let sanitized_env = build_sanitized_env(&spec.config)?;
 
         let (mut cmd, isolation_used, _linux_cgroup) =
-            prepare_platform_command(spec, &sanitized_env);
+            prepare_platform_command(spec, &sanitized_env)?;
 
         if job_cancel.is_some_and(CancelToken::is_cancelled)
             || pool_cancel.is_some_and(CancelToken::is_cancelled)
@@ -509,7 +538,18 @@ impl SandboxRunner {
         let child_pid = child.id();
 
         #[cfg(target_os = "linux")]
-        let isolation_used = attach_linux_cgroup(_linux_cgroup.as_ref(), child_pid, isolation_used);
+        let isolation_used = match attach_linux_cgroup(
+            _linux_cgroup.as_ref(),
+            child_pid,
+            isolation_used,
+            spec.config.require_isolation,
+        ) {
+            Ok(iso) => iso,
+            Err(err) => {
+                let _ = terminate_and_reap(&mut child, child_pid).await;
+                return Err(err);
+            }
+        };
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -777,7 +817,10 @@ struct LinuxCgroupGuard {
 #[cfg(target_os = "linux")]
 impl Drop for LinuxCgroupGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.dir);
+        if std::fs::remove_dir(&self.dir).is_err() {
+            let _ = std::fs::write(self.dir.join("cgroup.kill"), "1");
+            let _ = std::fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -788,12 +831,35 @@ struct LinuxCgroupGuard;
 fn prepare_platform_command(
     spec: &SandboxCommandSpec,
     sanitized_env: &BTreeMap<OsString, OsString>,
-) -> (Command, SandboxIsolation, Option<LinuxCgroupGuard>) {
+) -> Result<(Command, SandboxIsolation, Option<LinuxCgroupGuard>)> {
     let isolation_used = match spec.config.isolation {
-        SandboxIsolation::HostProcess => SandboxIsolation::HostProcess,
-        SandboxIsolation::MacOsIsolatedSubprocess | SandboxIsolation::LinuxNamespaceCgroup => {
+        SandboxIsolation::HostProcess => {
+            if spec.config.require_isolation {
+                return Err(WorkerError::SandboxSetup(
+                    "host_process isolation cannot satisfy require_isolation=true".to_owned(),
+                ));
+            }
+            SandboxIsolation::HostProcess
+        }
+        SandboxIsolation::LinuxNamespaceCgroup => {
+            if spec.config.require_isolation {
+                return Err(WorkerError::SandboxSetup(
+                    "LinuxNamespaceCgroup isolation requires a Linux host".to_owned(),
+                ));
+            }
             if cfg!(target_os = "macos") {
                 SandboxIsolation::MacOsIsolatedSubprocess
+            } else {
+                SandboxIsolation::HostProcess
+            }
+        }
+        SandboxIsolation::MacOsIsolatedSubprocess => {
+            if cfg!(target_os = "macos") {
+                SandboxIsolation::MacOsIsolatedSubprocess
+            } else if spec.config.require_isolation {
+                return Err(WorkerError::SandboxSetup(
+                    "MacOsIsolatedSubprocess isolation requires macOS".to_owned(),
+                ));
             } else {
                 SandboxIsolation::HostProcess
             }
@@ -801,54 +867,444 @@ fn prepare_platform_command(
     };
 
     let cmd = build_base_command(&spec.program, &spec.args, &spec.working_dir, sanitized_env);
-    (cmd, isolation_used, None)
+    Ok((cmd, isolation_used, None))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinuxMountTools {
+    mount_bin: PathBuf,
+    umount_bin: PathBuf,
+    pivot_root_bin: PathBuf,
+    mkdir_bin: PathBuf,
+    rmdir_bin: PathBuf,
+    ln_bin: PathBuf,
+    readlink_bin: PathBuf,
+    staging_dir: PathBuf,
+}
+
+#[allow(dead_code)]
+fn build_linux_unshare_args(
+    program: &str,
+    args: &[String],
+    canonical_working_dir: &std::path::Path,
+    mount_tools: Option<&LinuxMountTools>,
+) -> Vec<String> {
+    let mut wrapped = vec![
+        "--user".to_owned(),
+        "--map-root-user".to_owned(),
+        "--pid".to_owned(),
+        "--fork".to_owned(),
+        "--ipc".to_owned(),
+        "--uts".to_owned(),
+        "--net".to_owned(),
+        "--mount".to_owned(),
+        "--mount-proc".to_owned(),
+        "--kill-child".to_owned(),
+        "--".to_owned(),
+    ];
+
+    let ws_str = canonical_working_dir.to_string_lossy();
+    if let Some(tools) = mount_tools
+        && !canonical_working_dir.starts_with(&tools.staging_dir)
+    {
+        let staging = tools.staging_dir.to_string_lossy();
+        let mount_bin = tools.mount_bin.to_string_lossy();
+        let umount_bin = tools.umount_bin.to_string_lossy();
+        let pivot_bin = tools.pivot_root_bin.to_string_lossy();
+        let mkdir_bin = tools.mkdir_bin.to_string_lossy();
+        let rmdir_bin = tools.rmdir_bin.to_string_lossy();
+        let ln_bin = tools.ln_bin.to_string_lossy();
+        let readlink_bin = tools.readlink_bin.to_string_lossy();
+
+        let script = format!(
+            "set -eu\n\
+             WS=\"$1\"\n\
+             shift\n\
+             \"{mount_bin}\" --make-rprivate / 2>/dev/null || true\n\
+             \"{mount_bin}\" -t tmpfs -o mode=0755 tmpfs \"{staging}\"\n\
+             for d in /*; do\n\
+               [ -e \"$d\" ] || [ -L \"$d\" ] || continue\n\
+               case \"$d\" in\n\
+                 \"{staging}\"|/proc|/dev|/tmp) continue ;;\n\
+               esac\n\
+               if [ -L \"$d\" ]; then\n\
+                 target=$(\"{readlink_bin}\" \"$d\")\n\
+                 \"{ln_bin}\" -s \"$target\" \"{staging}$d\"\n\
+               elif [ -d \"$d\" ]; then\n\
+                 \"{mkdir_bin}\" -p \"{staging}$d\"\n\
+                 \"{mount_bin}\" --rbind \"$d\" \"{staging}$d\"\n\
+               fi\n\
+             done\n\
+             while IFS=' ' read -r _src tgt _rest; do\n\
+               case \"$tgt\" in\n\
+                 \"{staging}\"/*)\n\
+                   case \"$tgt\" in\n\
+                     \"{staging}\"/proc|\"{staging}\"/proc/*|\"{staging}\"/dev|\"{staging}\"/dev/*|\"{staging}\"/tmp|\"{staging}\"/tmp/*) ;;\n\
+                     *) \"{mount_bin}\" -o remount,ro,bind \"$tgt\" 2>/dev/null || true ;;\n\
+                   esac\n\
+                   ;;\n\
+               esac\n\
+             done < /proc/mounts\n\
+             \"{mkdir_bin}\" -p \"{staging}/proc\" \"{staging}/dev\" \"{staging}/tmp\" \"{staging}{staging}\"\n\
+             \"{mount_bin}\" --rbind /proc \"{staging}/proc\"\n\
+             \"{mount_bin}\" --rbind /dev \"{staging}/dev\"\n\
+             \"{mount_bin}\" -t tmpfs -o mode=1777 tmpfs \"{staging}/tmp\"\n\
+             \"{mkdir_bin}\" -p \"{staging}$WS\"\n\
+             \"{mount_bin}\" --bind \"$WS\" \"{staging}$WS\"\n\
+             \"{mkdir_bin}\" -p \"{staging}/.old_root\"\n\
+             \"{pivot_bin}\" \"{staging}\" \"{staging}/.old_root\"\n\
+             cd \"$WS\"\n\
+             \"{umount_bin}\" -l \"/.old_root\"\n\
+             \"{rmdir_bin}\" \"/.old_root\"\n\
+             \"{mount_bin}\" -o remount,ro / 2>/dev/null || true\n\
+             exec \"$@\""
+        );
+        wrapped.push("/bin/sh".to_owned());
+        wrapped.push("-c".to_owned());
+        wrapped.push(script);
+        wrapped.push("dvalin-sandbox".to_owned());
+        wrapped.push(ws_str.into_owned());
+        wrapped.push(program.to_owned());
+        wrapped.extend(args.iter().cloned());
+    } else {
+        wrapped.push(program.to_owned());
+        wrapped.extend(args.iter().cloned());
+    }
+
+    wrapped
+}
+
+#[allow(dead_code)]
+fn prepare_linux_cgroup_in(
+    cgroup_root: &std::path::Path,
+    rel_group: &str,
+    config: &SandboxConfig,
+    seq: u64,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if config.max_memory_bytes.is_none() && config.cpu_quota_percent.is_none() {
+        return Ok(None);
+    }
+
+    let cgroup_v2_controllers = cgroup_root.join("cgroup.controllers");
+    if !cgroup_v2_controllers.exists() {
+        return Err(format!(
+            "cgroups v2 controllers file missing at `{}`",
+            cgroup_v2_controllers.display()
+        ));
+    }
+
+    let rel_trimmed = rel_group.trim().trim_start_matches('/');
+    let self_dir = if rel_trimmed.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(rel_trimmed)
+    };
+
+    let parent_dir = resolve_or_evacuate_cgroup_parent(cgroup_root, &self_dir)?;
+    enable_cgroup_controllers(&parent_dir, config)?;
+
+    let cgroup_dir = parent_dir.join(format!("dvalin-forge-{}-{seq}", std::process::id()));
+    std::fs::create_dir(&cgroup_dir).map_err(|err| {
+        format!(
+            "failed to create cgroup directory `{}`: {err}",
+            cgroup_dir.display()
+        )
+    })?;
+
+    if let Some(mem_bytes) = config.max_memory_bytes
+        && let Err(err) = std::fs::write(cgroup_dir.join("memory.max"), mem_bytes.to_string())
+    {
+        let _ = std::fs::remove_dir(&cgroup_dir);
+        return Err(format!(
+            "failed to write cgroups v2 memory.max in `{}`: {err}",
+            cgroup_dir.display()
+        ));
+    }
+
+    if let Some(cpu_pct) = config.cpu_quota_percent {
+        let quota_us = u64::from(cpu_pct.max(1)).saturating_mul(1_000);
+        let cpu_max = format!("{quota_us} 100000");
+        if let Err(err) = std::fs::write(cgroup_dir.join("cpu.max"), cpu_max) {
+            let _ = std::fs::remove_dir(&cgroup_dir);
+            return Err(format!(
+                "failed to write cgroups v2 cpu.max in `{}`: {err}",
+                cgroup_dir.display()
+            ));
+        }
+    }
+
+    Ok(Some(cgroup_dir))
+}
+
+#[allow(dead_code)]
+fn resolve_or_evacuate_cgroup_parent(
+    cgroup_root: &std::path::Path,
+    self_dir: &std::path::Path,
+) -> std::result::Result<PathBuf, String> {
+    if self_dir == cgroup_root {
+        return Ok(self_dir.to_path_buf());
+    }
+
+    if self_dir.file_name().and_then(|name| name.to_str()) == Some("dvalin-worker.leaf")
+        && let Some(parent) = self_dir.parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+
+    let procs_path = self_dir.join("cgroup.procs");
+    let procs_raw = std::fs::read_to_string(&procs_path).map_err(|err| {
+        format!(
+            "failed to read cgroups v2 procs at `{}`: {err}",
+            procs_path.display()
+        )
+    })?;
+    let active_pids: Vec<&str> = procs_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if active_pids.is_empty() {
+        return Ok(self_dir.to_path_buf());
+    }
+
+    // Evacuate internal processes into a dedicated leaf child cgroup to satisfy the cgroups v2
+    // "no internal processes" rule before enabling controllers on `self_dir/cgroup.subtree_control`.
+    let leaf_dir = self_dir.join("dvalin-worker.leaf");
+    if let Err(err) = std::fs::create_dir_all(&leaf_dir) {
+        return fallback_sibling_cgroup_parent(
+            cgroup_root,
+            self_dir,
+            &format!(
+                "failed creating leaf cgroup `{}`: {err}",
+                leaf_dir.display()
+            ),
+        );
+    }
+
+    let leaf_procs = leaf_dir.join("cgroup.procs");
+    for pid in active_pids {
+        if let Err(err) = std::fs::write(&leaf_procs, pid) {
+            return fallback_sibling_cgroup_parent(
+                cgroup_root,
+                self_dir,
+                &format!(
+                    "failed moving pid `{pid}` into `{}`: {err}",
+                    leaf_procs.display()
+                ),
+            );
+        }
+    }
+
+    let remaining = std::fs::read_to_string(&procs_path).unwrap_or_default();
+    if remaining.lines().any(|line| !line.trim().is_empty()) {
+        return fallback_sibling_cgroup_parent(
+            cgroup_root,
+            self_dir,
+            "parent cgroup.procs remained non-empty after leaf evacuation",
+        );
+    }
+
+    Ok(self_dir.to_path_buf())
+}
+
+#[allow(dead_code)]
+fn fallback_sibling_cgroup_parent(
+    cgroup_root: &std::path::Path,
+    self_dir: &std::path::Path,
+    reason: &str,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(parent) = self_dir.parent()
+        && parent != cgroup_root
+    {
+        let parent_procs = std::fs::read_to_string(parent.join("cgroup.procs")).unwrap_or_default();
+        if !parent_procs.lines().any(|line| !line.trim().is_empty()) {
+            return Ok(parent.to_path_buf());
+        }
+    }
+    Err(reason.to_owned())
+}
+
+#[allow(dead_code)]
+fn enable_cgroup_controllers(
+    parent_dir: &std::path::Path,
+    config: &SandboxConfig,
+) -> std::result::Result<(), String> {
+    let avail_raw =
+        std::fs::read_to_string(parent_dir.join("cgroup.controllers")).map_err(|err| {
+            format!(
+                "failed to read `{}/cgroup.controllers`: {err}",
+                parent_dir.display()
+            )
+        })?;
+    let avail: BTreeSet<&str> = avail_raw.split_whitespace().collect();
+
+    let subtree_path = parent_dir.join("cgroup.subtree_control");
+    let enabled_raw = std::fs::read_to_string(&subtree_path).unwrap_or_default();
+    let enabled: BTreeSet<&str> = enabled_raw.split_whitespace().collect();
+
+    let mut needed = Vec::new();
+    if config.max_memory_bytes.is_some() && !enabled.contains("memory") {
+        if !avail.contains("memory") {
+            return Err(format!(
+                "cgroups v2 `memory` controller is unavailable in `{}`",
+                parent_dir.display()
+            ));
+        }
+        needed.push("+memory");
+    }
+    if config.cpu_quota_percent.is_some() && !enabled.contains("cpu") {
+        if !avail.contains("cpu") {
+            return Err(format!(
+                "cgroups v2 `cpu` controller is unavailable in `{}`",
+                parent_dir.display()
+            ));
+        }
+        needed.push("+cpu");
+    }
+
+    if !needed.is_empty() {
+        let ctrl_line = needed.join(" ");
+        std::fs::write(&subtree_path, &ctrl_line).map_err(|err| {
+            format!(
+                "failed to enable `{ctrl_line}` on `{}`: {err}",
+                subtree_path.display()
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxUnshareInfo {
+    unshare_bin: PathBuf,
+    mount_tools: Option<LinuxMountTools>,
 }
 
 #[cfg(target_os = "linux")]
 fn prepare_platform_command(
     spec: &SandboxCommandSpec,
     sanitized_env: &BTreeMap<OsString, OsString>,
-) -> (Command, SandboxIsolation, Option<LinuxCgroupGuard>) {
+) -> Result<(Command, SandboxIsolation, Option<LinuxCgroupGuard>)> {
     if spec.config.isolation != SandboxIsolation::LinuxNamespaceCgroup {
+        if spec.config.require_isolation {
+            return Err(WorkerError::SandboxSetup(format!(
+                "isolation mode {:?} cannot satisfy require_isolation=true on Linux",
+                spec.config.isolation
+            )));
+        }
         let cmd = build_base_command(&spec.program, &spec.args, &spec.working_dir, sanitized_env);
-        return (cmd, SandboxIsolation::HostProcess, None);
+        return Ok((cmd, SandboxIsolation::HostProcess, None));
     }
 
-    let cgroup_guard = try_prepare_linux_cgroup(&spec.config);
-    if let Some(unshare_bin) = detect_linux_unshare() {
-        let mut wrapped_args = vec![
-            "--user".to_owned(),
-            "--map-root-user".to_owned(),
-            "--pid".to_owned(),
-            "--fork".to_owned(),
-            "--ipc".to_owned(),
-            "--uts".to_owned(),
-            "--".to_owned(),
-            spec.program.clone(),
-        ];
-        wrapped_args.extend(spec.args.iter().cloned());
+    let cgroup_guard = try_prepare_linux_cgroup(&spec.config)?;
+    if let Some(unshare_info) = detect_linux_unshare() {
+        let canonical_ws =
+            std::fs::canonicalize(&spec.working_dir).unwrap_or_else(|_| spec.working_dir.clone());
+        let wrapped_args = build_linux_unshare_args(
+            &spec.program,
+            &spec.args,
+            &canonical_ws,
+            unshare_info.mount_tools.as_ref(),
+        );
         let cmd = build_base_command(
-            unshare_bin.to_string_lossy().as_ref(),
+            unshare_info.unshare_bin.to_string_lossy().as_ref(),
             &wrapped_args,
-            &spec.working_dir,
+            &canonical_ws,
             sanitized_env,
         );
-        return (cmd, SandboxIsolation::LinuxNamespaceCgroup, cgroup_guard);
+        return Ok((cmd, SandboxIsolation::LinuxNamespaceCgroup, cgroup_guard));
+    }
+
+    if spec.config.require_isolation {
+        return Err(WorkerError::SandboxSetup(
+            "Linux unshare namespace isolation (--user --pid --net --mount --mount-proc --kill-child) is unavailable".to_owned(),
+        ));
     }
 
     tracing::debug!(
         "unprivileged Linux `unshare` namespace unavailable; falling back to isolated host subprocess"
     );
     let cmd = build_base_command(&spec.program, &spec.args, &spec.working_dir, sanitized_env);
-    (cmd, SandboxIsolation::HostProcess, cgroup_guard)
+    Ok((cmd, SandboxIsolation::HostProcess, cgroup_guard))
 }
 
 #[cfg(target_os = "linux")]
-fn detect_linux_unshare() -> Option<&'static PathBuf> {
-    use std::sync::OnceLock;
-    static UNSHARE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+fn find_linux_tool(name: &str) -> Option<PathBuf> {
+    for dir in ["/bin", "/usr/bin", "/sbin", "/usr/sbin"] {
+        let candidate = PathBuf::from(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
-    UNSHARE_BIN
+#[cfg(target_os = "linux")]
+fn detect_linux_mount_tools(unshare_bin: &std::path::Path) -> Option<LinuxMountTools> {
+    let mount_bin = find_linux_tool("mount")?;
+    let umount_bin = find_linux_tool("umount")?;
+    let pivot_root_bin = find_linux_tool("pivot_root")?;
+    let mkdir_bin = find_linux_tool("mkdir")?;
+    let rmdir_bin = find_linux_tool("rmdir")?;
+    let ln_bin = find_linux_tool("ln")?;
+    let readlink_bin = find_linux_tool("readlink")?;
+    let staging_dir = ["/mnt", "/media", "/srv"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_dir())?;
+
+    let m = mount_bin.to_string_lossy();
+    let probe_script = format!(
+        "\"{m}\" --make-rprivate / 2>/dev/null || true; \"{m}\" -t tmpfs -o mode=0755 tmpfs \"{}\"",
+        staging_dir.display()
+    );
+    let ok = std::process::Command::new(unshare_bin)
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--ipc",
+            "--uts",
+            "--net",
+            "--mount",
+            "--mount-proc",
+            "--kill-child",
+            "--",
+            "/bin/sh",
+            "-c",
+            &probe_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+
+    if ok {
+        Some(LinuxMountTools {
+            mount_bin,
+            umount_bin,
+            pivot_root_bin,
+            mkdir_bin,
+            rmdir_bin,
+            ln_bin,
+            readlink_bin,
+            staging_dir,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_unshare() -> Option<&'static LinuxUnshareInfo> {
+    use std::sync::OnceLock;
+    static UNSHARE_INFO: OnceLock<Option<LinuxUnshareInfo>> = OnceLock::new();
+
+    UNSHARE_INFO
         .get_or_init(|| {
             for candidate in ["/usr/bin/unshare", "/bin/unshare"] {
                 let path = PathBuf::from(candidate);
@@ -863,6 +1319,10 @@ fn detect_linux_unshare() -> Option<&'static PathBuf> {
                         "--fork",
                         "--ipc",
                         "--uts",
+                        "--net",
+                        "--mount",
+                        "--mount-proc",
+                        "--kill-child",
                         "--",
                         "/bin/sh",
                         "-c",
@@ -874,7 +1334,11 @@ fn detect_linux_unshare() -> Option<&'static PathBuf> {
                     .status()
                     .is_ok_and(|status| status.success());
                 if ok {
-                    return Some(path);
+                    let mount_tools = detect_linux_mount_tools(&path);
+                    return Some(LinuxUnshareInfo {
+                        unshare_bin: path,
+                        mount_tools,
+                    });
                 }
             }
             None
@@ -883,56 +1347,56 @@ fn detect_linux_unshare() -> Option<&'static PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn try_prepare_linux_cgroup(config: &SandboxConfig) -> Option<LinuxCgroupGuard> {
+fn try_prepare_linux_cgroup(config: &SandboxConfig) -> Result<Option<LinuxCgroupGuard>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CGROUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     if config.max_memory_bytes.is_none() && config.cpu_quota_percent.is_none() {
-        return None;
+        return Ok(None);
     }
 
-    let cgroup_v2_controllers = std::path::Path::new("/sys/fs/cgroup/cgroup.controllers");
-    if !cgroup_v2_controllers.exists() {
-        return None;
-    }
-
-    let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel_group = self_cgroup
+    let self_cgroup = match std::fs::read_to_string("/proc/self/cgroup") {
+        Ok(raw) => raw,
+        Err(err) => {
+            if config.require_isolation {
+                return Err(WorkerError::SandboxSetup(format!(
+                    "failed to read /proc/self/cgroup: {err}"
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    let Some(rel_group) = self_cgroup
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
-        .map(|s| s.trim().trim_start_matches('/'))?;
-
-    let parent_dir = if rel_group.is_empty() {
-        PathBuf::from("/sys/fs/cgroup")
-    } else {
-        PathBuf::from("/sys/fs/cgroup").join(rel_group)
+        .map(|s| s.trim().trim_start_matches('/'))
+    else {
+        if config.require_isolation {
+            return Err(WorkerError::SandboxSetup(
+                "missing cgroups v2 `0::` entry in /proc/self/cgroup".to_owned(),
+            ));
+        }
+        return Ok(None);
     };
 
     let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cgroup_dir = parent_dir.join(format!("dvalin-forge-{}-{seq}", std::process::id()));
-    if std::fs::create_dir(&cgroup_dir).is_err() {
-        return None;
-    }
-
-    if let Some(mem_bytes) = config.max_memory_bytes
-        && std::fs::write(cgroup_dir.join("memory.max"), mem_bytes.to_string()).is_err()
-    {
-        tracing::debug!("cgroups v2 memory.max unavailable; continuing without cgroup memory cap");
-        let _ = std::fs::remove_dir(&cgroup_dir);
-        return None;
-    }
-
-    if let Some(cpu_pct) = config.cpu_quota_percent {
-        let quota_us = u64::from(cpu_pct.max(1)).saturating_mul(1_000);
-        let cpu_max = format!("{quota_us} 100000");
-        if std::fs::write(cgroup_dir.join("cpu.max"), cpu_max).is_err() {
-            tracing::debug!("cgroups v2 cpu.max unavailable; continuing without cgroup CPU cap");
-            let _ = std::fs::remove_dir(&cgroup_dir);
-            return None;
+    match prepare_linux_cgroup_in(
+        std::path::Path::new("/sys/fs/cgroup"),
+        rel_group,
+        config,
+        seq,
+    ) {
+        Ok(Some(dir)) => Ok(Some(LinuxCgroupGuard { dir })),
+        Ok(None) => Ok(None),
+        Err(reason) => {
+            if config.require_isolation {
+                Err(WorkerError::SandboxSetup(reason))
+            } else {
+                tracing::debug!(reason = %reason, "cgroups v2 unavailable; continuing without cgroup limits");
+                Ok(None)
+            }
         }
     }
-
-    Some(LinuxCgroupGuard { dir: cgroup_dir })
 }
 
 #[cfg(target_os = "linux")]
@@ -940,15 +1404,24 @@ fn attach_linux_cgroup(
     guard: Option<&LinuxCgroupGuard>,
     child_pid: Option<u32>,
     isolation_used: SandboxIsolation,
-) -> SandboxIsolation {
+    require_isolation: bool,
+) -> Result<SandboxIsolation> {
     let (Some(cg), Some(pid)) = (guard, child_pid) else {
-        return isolation_used;
+        return Ok(isolation_used);
     };
-    if std::fs::write(cg.dir.join("cgroup.procs"), pid.to_string()).is_ok() {
-        SandboxIsolation::LinuxNamespaceCgroup
-    } else {
-        tracing::debug!("failed to attach child pid `{pid}` to cgroup.procs; continuing");
-        isolation_used
+    match std::fs::write(cg.dir.join("cgroup.procs"), pid.to_string()) {
+        Ok(()) => Ok(SandboxIsolation::LinuxNamespaceCgroup),
+        Err(err) => {
+            if require_isolation {
+                Err(WorkerError::SandboxSetup(format!(
+                    "failed to attach child pid `{pid}` to cgroup.procs at `{}`: {err}",
+                    cg.dir.display()
+                )))
+            } else {
+                tracing::debug!("failed to attach child pid `{pid}` to cgroup.procs: {err}");
+                Ok(isolation_used)
+            }
+        }
     }
 }
 
@@ -1052,6 +1525,151 @@ mod tests {
         let out = runner.run_cancellable(&spec, Some(&token)).await?;
         assert!(out.succeeded());
         assert_eq!(out.stdout, b"alive\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_isolation_rejects_host_process_and_cross_platform_fallback() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let runner = SandboxRunner::new();
+
+        let host_spec = SandboxCommandSpec::new("/bin/true", dir.path()).with_config(
+            SandboxConfig::new(Duration::from_secs(5))
+                .with_isolation(SandboxIsolation::HostProcess)
+                .with_require_isolation(true),
+        );
+        assert!(matches!(
+            runner.run(&host_spec).await,
+            Err(WorkerError::SandboxSetup(_))
+        ));
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let linux_spec = SandboxCommandSpec::new("/bin/true", dir.path()).with_config(
+                SandboxConfig::new(Duration::from_secs(5))
+                    .with_isolation(SandboxIsolation::LinuxNamespaceCgroup)
+                    .with_require_isolation(true),
+            );
+            assert!(matches!(
+                runner.run(&linux_spec).await,
+                Err(WorkerError::SandboxSetup(_))
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn linux_unshare_args_and_cgroup_evacuation_handle_no_internal_processes() -> TestResult {
+        let args = build_linux_unshare_args(
+            "/bin/echo",
+            &["hello".to_owned()],
+            std::path::Path::new("/var/lib/dvalin-worker/workspaces/ws1"),
+            None,
+        );
+        for flag in [
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--ipc",
+            "--uts",
+            "--net",
+            "--mount",
+            "--mount-proc",
+            "--kill-child",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "missing {flag}");
+        }
+
+        let tools = LinuxMountTools {
+            mount_bin: PathBuf::from("/bin/mount"),
+            umount_bin: PathBuf::from("/bin/umount"),
+            pivot_root_bin: PathBuf::from("/sbin/pivot_root"),
+            mkdir_bin: PathBuf::from("/bin/mkdir"),
+            rmdir_bin: PathBuf::from("/bin/rmdir"),
+            ln_bin: PathBuf::from("/bin/ln"),
+            readlink_bin: PathBuf::from("/bin/readlink"),
+            staging_dir: PathBuf::from("/mnt"),
+        };
+        let mount_args = build_linux_unshare_args(
+            "/bin/echo",
+            &["hi".to_owned()],
+            std::path::Path::new("/var/lib/dvalin-worker/workspaces/ws1"),
+            Some(&tools),
+        );
+        assert!(mount_args.iter().any(|a| a.contains("pivot_root")));
+        assert!(mount_args.iter().any(|a| a.contains("remount,ro,bind")));
+
+        // Simulate cgroups v2 "no internal processes" rule with a service unit cgroup and a
+        // delegated parent slice.
+        let tmp = tempfile::tempdir()?;
+        let cg_root = tmp.path();
+        std::fs::write(cg_root.join("cgroup.controllers"), "cpu memory pids\n")?;
+        let slice_dir = cg_root.join("system.slice");
+        let service_dir = slice_dir.join("dvalin-worker.service");
+        std::fs::create_dir_all(&service_dir)?;
+        std::fs::write(slice_dir.join("cgroup.controllers"), "cpu memory pids\n")?;
+        std::fs::write(slice_dir.join("cgroup.procs"), "")?;
+        std::fs::write(service_dir.join("cgroup.controllers"), "cpu memory pids\n")?;
+        std::fs::write(service_dir.join("cgroup.subtree_control"), "")?;
+        std::fs::write(service_dir.join("cgroup.procs"), "12345\n")?;
+
+        let cfg = SandboxConfig::new(Duration::from_secs(5))
+            .with_max_memory_bytes(Some(1_048_576))
+            .with_cpu_quota_percent(Some(200));
+
+        // On mock regular fs `service_dir/cgroup.procs` remains non-empty so evacuation writes
+        // `12345` into `dvalin-worker.leaf/cgroup.procs` and falls back to the clean parent slice.
+        let child_1 =
+            prepare_linux_cgroup_in(cg_root, "system.slice/dvalin-worker.service", &cfg, 1)
+                .map_err(|e| format!("unexpected cgroup err: {e}"))?
+                .ok_or("expected cgroup dir")?;
+        assert!(
+            service_dir
+                .join("dvalin-worker.leaf/cgroup.procs")
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(service_dir.join("dvalin-worker.leaf/cgroup.procs"))?,
+            "12345"
+        );
+        assert_eq!(child_1.parent(), Some(slice_dir.as_path()));
+        assert_eq!(
+            std::fs::read_to_string(child_1.join("memory.max"))?,
+            "1048576"
+        );
+        assert_eq!(
+            std::fs::read_to_string(child_1.join("cpu.max"))?,
+            "200000 100000"
+        );
+        let slice_subtree = std::fs::read_to_string(slice_dir.join("cgroup.subtree_control"))?;
+        assert!(slice_subtree.contains("memory"));
+        assert!(slice_subtree.contains("cpu"));
+
+        // Once kernel moves `12345` out of `service_dir/cgroup.procs`, `service_dir` delegates
+        // directly to child cgroups.
+        std::fs::write(service_dir.join("cgroup.procs"), "")?;
+        let child_2 =
+            prepare_linux_cgroup_in(cg_root, "system.slice/dvalin-worker.service", &cfg, 2)
+                .map_err(|e| format!("unexpected direct service cgroup err: {e}"))?
+                .ok_or("expected service child cgroup dir")?;
+        assert_eq!(child_2.parent(), Some(service_dir.as_path()));
+        let service_subtree = std::fs::read_to_string(service_dir.join("cgroup.subtree_control"))?;
+        assert!(service_subtree.contains("memory"));
+        assert!(service_subtree.contains("cpu"));
+
+        // Subsequent call from `dvalin-worker.leaf` creates a sibling sub-cgroup under service_dir.
+        let child_3 = prepare_linux_cgroup_in(
+            cg_root,
+            "system.slice/dvalin-worker.service/dvalin-worker.leaf",
+            &cfg,
+            3,
+        )
+        .map_err(|e| format!("unexpected sibling cgroup err: {e}"))?
+        .ok_or("expected sibling cgroup dir")?;
+        assert_eq!(child_3.parent(), Some(service_dir.as_path()));
+
         Ok(())
     }
 }

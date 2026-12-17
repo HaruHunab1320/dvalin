@@ -11,7 +11,7 @@ use dvalin_core::{
     CanonicalPath, CasStore, ChangesetId, FileMode, LeafEntry, LeafKind, RepoId, TreeId,
     TreeMergeConflictKind, build_merkle_tree,
 };
-use dvalin_forge::action_cache::ActionCache;
+use dvalin_forge::action_cache::{ActionCache, CacheTrustTier};
 use dvalin_forge::bisect::{
     BatchCommit, BisectEngine, BisectError, BisectRequest, CasObjectLookup, RevertOutcome,
 };
@@ -19,7 +19,7 @@ use dvalin_forge::graph::{TargetGraph, TargetTier};
 use dvalin_forge::queue::{
     BatchStatus, CandidateGateOutcome, OptimisticLandPipeline, OptimisticQueueConfig, QueueError,
 };
-use dvalin_forge::sandbox::SandboxConfig;
+use dvalin_forge::sandbox::{SandboxConfig, SandboxIsolation};
 use dvalin_forge::worker::{WarmWorkerPool, WorkerPoolConfig};
 use dvalin_workspace::{LocalWorkspaceConfig, LocalWorkspaceProvider};
 use tempfile::TempDir;
@@ -35,6 +35,14 @@ struct ForgeHarness {
 }
 
 fn setup_harness(temp: TempDir, repo_name: &str) -> Result<ForgeHarness, Box<dyn Error>> {
+    setup_harness_with_sandbox(temp, repo_name, SandboxConfig::new(Duration::from_secs(15)))
+}
+
+fn setup_harness_with_sandbox(
+    temp: TempDir,
+    repo_name: &str,
+    sandbox: SandboxConfig,
+) -> Result<ForgeHarness, Box<dyn Error>> {
     let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
         temp.path().join("cas"),
     ))?);
@@ -46,8 +54,7 @@ fn setup_harness(temp: TempDir, repo_name: &str) -> Result<ForgeHarness, Box<dyn
         temp.path().join("ws-cache"),
         temp.path().join("ws-roots"),
     )));
-    let pool_cfg =
-        WorkerPoolConfig::new(2).with_default_sandbox(SandboxConfig::new(Duration::from_secs(15)));
+    let pool_cfg = WorkerPoolConfig::new(2).with_default_sandbox(sandbox);
     let pool = WarmWorkerPool::new(pool_cfg, Arc::clone(&cas) as Arc<dyn CasStore>, workspaces)?;
     let repo_id = RepoId::parse(repo_name)?;
 
@@ -310,7 +317,11 @@ async fn ten_commit_batch_bisects_culprit_and_preserves_subsequent_commits() -> 
 async fn flaky_heavy_test_recovers_without_bisection() -> TestResult {
     let temp = TempDir::new()?;
     let marker_path = temp.path().join("flaky-attempt-1.marker");
-    let harness = setup_harness(temp, "dvalin-m4-flaky")?;
+    let harness = setup_harness_with_sandbox(
+        temp,
+        "dvalin-m4-flaky",
+        SandboxConfig::new(Duration::from_secs(15)).with_isolation(SandboxIsolation::HostProcess),
+    )?;
 
     let manifest = r#"
 [targets.fast_lint]
@@ -443,7 +454,8 @@ async fn fast_pre_land_gate_rejects_bad_commit_before_queue() -> TestResult {
     assert_eq!(pipeline.optimistic_head_tree(), base_tree);
     assert_eq!(pipeline.confirmed_tree(), base_tree);
 
-    // Re-submitting the exact failing commit hits ActionCache and still rejects cleanly.
+    // Re-submitting the exact failing commit does NOT hit ActionCache (`P0-4` forbids caching
+    // non-zero exit codes) and re-evaluates cleanly to rejection.
     match pipeline.submit_candidate(bad_commit).await? {
         CandidateGateOutcome::RejectedFastGate {
             failed_targets,
@@ -451,10 +463,10 @@ async fn fast_pre_land_gate_rejects_bad_commit_before_queue() -> TestResult {
             ..
         } => {
             assert_eq!(failed_targets, vec!["fast_bad".to_owned()]);
-            assert_eq!(cache_hits, 1);
+            assert_eq!(cache_hits, 0);
         }
         CandidateGateOutcome::OptimisticallyLanded { .. } => {
-            return Err("expected cached fast gate rejection".into());
+            return Err("expected fast gate rejection".into());
         }
     }
 
@@ -680,6 +692,367 @@ async fn conflicting_compensating_revert_and_no_culprit_found() -> TestResult {
         bisect.bisect(&passing_req).await,
         Err(BisectError::NoCulpritFound { .. })
     ));
+
+    harness.pool.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bisect_verifies_base_tree_uses_flaky_retries_and_captures_declared_outputs() -> TestResult
+{
+    let temp = TempDir::new()?;
+    let marker_path = temp.path().join("bisect-flaky.marker");
+    let harness = setup_harness_with_sandbox(
+        temp,
+        "dvalin-p0-bisect-base",
+        SandboxConfig::new(Duration::from_secs(15)).with_isolation(SandboxIsolation::HostProcess),
+    )?;
+    let bad_path = CanonicalPath::parse("crates/bad/src/lib.rs")?;
+
+    // 1. Broken batch_base_tree must be rejected upfront (`InvalidRequest`).
+    let graph = Arc::new(TargetGraph::from_toml_str(standard_manifest())?);
+    let broken_base = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(bad_path.clone(), b"// SUBTLE_BUG\n".to_vec())]),
+    )
+    .await?;
+    let next_tree = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(bad_path.clone(), b"// SUBTLE_BUG v2\n".to_vec())]),
+    )
+    .await?;
+    let bisect = BisectEngine::new(
+        Arc::clone(&graph),
+        harness.action_cache.clone(),
+        harness.pool.clone(),
+        Arc::clone(&harness.cas) as Arc<dyn CasStore>,
+        harness.repo_id.clone(),
+    );
+    let broken_req = BisectRequest::new(
+        broken_base,
+        vec![BatchCommit::new(
+            make_commit_id("c0"),
+            broken_base,
+            next_tree,
+            vec![bad_path.clone()],
+            "on broken base",
+        )],
+    )
+    .with_failed_targets(vec!["heavy_bad".to_owned()]);
+    assert!(matches!(
+        bisect.bisect(&broken_req).await,
+        Err(BisectError::InvalidRequest(_))
+    ));
+
+    // 2. Clean base + flaky midpoint + declared outputs captured before workspace destruction.
+    let flaky_manifest = r#"
+[targets.heavy_emit]
+tier = "heavy"
+sources = ["src/**/*.txt"]
+outputs = ["out/*.txt"]
+command = [
+  "/bin/sh",
+  "-c",
+  "if [ ! -f \"$FLAKY_BISECT_MARKER\" ]; then : > \"$FLAKY_BISECT_MARKER\"; exit 1; fi; /bin/mkdir -p out && /bin/cp src/data.txt out/built.txt"
+]
+"#;
+    let flaky_graph = Arc::new(TargetGraph::from_toml_str(flaky_manifest)?);
+    let data_path = CanonicalPath::parse("src/data.txt")?;
+    let clean_base = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(data_path.clone(), b"v0\n".to_vec())]),
+    )
+    .await?;
+    let c0_tree = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(data_path.clone(), b"v1\n".to_vec())]),
+    )
+    .await?;
+    let c1_tree = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(data_path.clone(), b"v2\n".to_vec())]),
+    )
+    .await?;
+    let flaky_bisect = BisectEngine::new(
+        Arc::clone(&flaky_graph),
+        harness.action_cache.clone(),
+        harness.pool.clone(),
+        Arc::clone(&harness.cas) as Arc<dyn CasStore>,
+        harness.repo_id.clone(),
+    );
+    let flaky_req = BisectRequest::new(
+        clean_base,
+        vec![
+            BatchCommit::new(
+                make_commit_id("f0"),
+                clean_base,
+                c0_tree,
+                vec![data_path.clone()],
+                "f0",
+            ),
+            BatchCommit::new(
+                make_commit_id("f1"),
+                c0_tree,
+                c1_tree,
+                vec![data_path],
+                "f1",
+            ),
+        ],
+    )
+    .with_default_env(BTreeMap::from([(
+        "FLAKY_BISECT_MARKER".to_owned(),
+        marker_path.to_string_lossy().into_owned(),
+    )]))
+    .with_max_flaky_retries(1)
+    .with_failed_targets(vec!["heavy_emit".to_owned()]);
+    assert!(matches!(
+        flaky_bisect.bisect(&flaky_req).await,
+        Err(BisectError::NoCulpritFound { .. })
+    ));
+    assert!(marker_path.is_file());
+
+    // Re-checking clean_base hits ActionCache with archived `out/built.txt` output.
+    let mut lookup = CasObjectLookup::new();
+    lookup
+        .preload_trees(harness.cas.as_ref(), clean_base)
+        .await?;
+    let pruner = dvalin_forge::prune::AffectedPruner::new(flaky_graph.as_ref());
+    let digest = pruner
+        .all_target_input_digests_from_tree(&clean_base, &lookup)?
+        .get("heavy_emit")
+        .copied()
+        .ok_or("missing heavy_emit digest")?;
+    let spec = flaky_graph
+        .get("heavy_emit")
+        .ok_or("missing heavy_emit spec")?;
+    let key = dvalin_forge::action_cache::ActionKeyInput::new(
+        &spec.name,
+        dvalin_forge::prune::hash_to_blob_id(digest),
+        &spec.toolchain_hash,
+        spec.command.iter().map(String::as_str),
+    )
+    .with_outputs(spec.outputs.iter().map(String::as_str))
+    .with_env_allowlist(["FLAKY_BISECT_MARKER"])
+    .with_env(BTreeMap::from([(
+        "FLAKY_BISECT_MARKER".to_owned(),
+        marker_path.to_string_lossy().into_owned(),
+    )]))
+    .compute_key()?;
+    let cached = harness
+        .action_cache
+        .get_for_tier(&key, CacheTrustTier::Main)
+        .await?
+        .ok_or("expected cached heavy_emit output")?;
+    assert_eq!(cached.outputs.len(), 1);
+    assert_eq!(cached.outputs[0].path.as_str(), "out/built.txt");
+
+    harness.pool.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_preserves_maximal_passing_prefix_and_reloads_dvalin_toml() -> TestResult {
+    let temp = TempDir::new()?;
+    let harness = setup_harness(temp, "dvalin-prefix-reload")?;
+
+    let toml_path = CanonicalPath::parse("dvalin.toml")?;
+    let bad_path = CanonicalPath::parse("crates/bad/src/lib.rs")?;
+    let good_path = CanonicalPath::parse("crates/other/good.txt")?;
+
+    let initial_manifest = standard_manifest();
+    let mut files = BTreeMap::new();
+    files.insert(toml_path.clone(), initial_manifest.as_bytes().to_vec());
+    files.insert(
+        bad_path.clone(),
+        b"pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n".to_vec(),
+    );
+    files.insert(good_path.clone(), b"ok\n".to_vec());
+    let base_tree = commit_tree(harness.cas.as_ref(), &files).await?;
+    let initial_graph = Arc::new(TargetGraph::from_toml_str(initial_manifest)?);
+
+    let pipeline = OptimisticLandPipeline::new(
+        OptimisticQueueConfig::new(6).with_max_flaky_retries(0),
+        initial_graph,
+        harness.action_cache.clone(),
+        harness.pool.clone(),
+        Arc::clone(&harness.cas) as Arc<dyn CasStore>,
+        harness.repo_id.clone(),
+        base_tree,
+    )?;
+
+    // c0 & c1 are clean (c1 also adds a new target to dvalin.toml!).
+    let mut c0_files = files.clone();
+    c0_files.insert(good_path.clone(), b"clean-c0\n".to_vec());
+    let c0_tree = commit_tree(harness.cas.as_ref(), &c0_files).await?;
+    let c0 = BatchCommit::new(
+        make_commit_id("p-c0"),
+        base_tree,
+        c0_tree,
+        vec![good_path.clone()],
+        "clean 0",
+    );
+
+    let updated_manifest = format!(
+        "{initial_manifest}\n[targets.heavy_dynamic]\ntier = \"heavy\"\nsources = [\"crates/other/**/*.txt\"]\ncommand = [\"/bin/sh\", \"-c\", \"test -f crates/other/good.txt\"]\n"
+    );
+    let mut c1_files = c0_files.clone();
+    c1_files.insert(toml_path.clone(), updated_manifest.into_bytes());
+    let c1_tree = commit_tree(harness.cas.as_ref(), &c1_files).await?;
+    let c1 = BatchCommit::new(
+        make_commit_id("p-c1"),
+        c0_tree,
+        c1_tree,
+        vec![toml_path],
+        "clean 1 updates dvalin.toml",
+    );
+
+    // c2 breaks `heavy_bad`, c3 modifies the exact same line conflicting with reverting c2.
+    let mut c2_files = c1_files.clone();
+    c2_files.insert(
+        bad_path.clone(),
+        b"pub fn a() -> i32 { 10 } // SUBTLE_BUG\npub fn b() -> i32 { 2 }\n".to_vec(),
+    );
+    let c2_tree = commit_tree(harness.cas.as_ref(), &c2_files).await?;
+    let c2 = BatchCommit::new(
+        make_commit_id("p-c2"),
+        c1_tree,
+        c2_tree,
+        vec![bad_path.clone()],
+        "culprit c2",
+    );
+
+    let mut c3_files = c2_files.clone();
+    c3_files.insert(
+        bad_path.clone(),
+        b"pub fn a() -> i32 { 20 } // SUBTLE_BUG\npub fn b() -> i32 { 2 }\n".to_vec(),
+    );
+    let c3_tree = commit_tree(harness.cas.as_ref(), &c3_files).await?;
+    let c3 = BatchCommit::new(
+        make_commit_id("p-c3"),
+        c2_tree,
+        c3_tree,
+        vec![bad_path],
+        "overlapping c3",
+    );
+
+    for c in [c0, c1, c2, c3] {
+        let gate = pipeline.submit_candidate(c).await?;
+        assert!(matches!(
+            gate,
+            CandidateGateOutcome::OptimisticallyLanded { .. }
+        ));
+    }
+    assert!(pipeline.optimistic_graph().contains("heavy_dynamic"));
+
+    let outcome = pipeline.flush_heavy_batch().await?;
+    let BatchStatus::RevertedCulprit {
+        bisect_report,
+        revert_outcome: RevertOutcome::Conflict { .. },
+        clean_post_revert_verified,
+    } = outcome.status
+    else {
+        return Err(format!("expected conflict status, got {:?}", outcome.status).into());
+    };
+    assert_eq!(bisect_report.culprit_index, 2);
+    assert!(!clean_post_revert_verified);
+    // Clean prefix [c0, c1] MUST be preserved in confirmed_tree instead of reverting to base_tree!
+    assert_eq!(outcome.confirmed_tree, c1_tree);
+    assert_eq!(pipeline.confirmed_tree(), c1_tree);
+    assert!(pipeline.confirmed_graph().contains("heavy_dynamic"));
+
+    harness.pool.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn submit_candidate_does_not_block_behind_slow_heavy_flush() -> TestResult {
+    let temp = TempDir::new()?;
+    let harness = setup_harness(temp, "dvalin-decoupled-locks")?;
+    let manifest = r#"
+[targets.fast_ok]
+tier = "fast"
+sources = ["src/**/*.txt"]
+command = ["/bin/sh", "-c", "exit 0"]
+
+[targets.heavy_slow]
+tier = "heavy"
+sources = ["src/**/*.txt"]
+command = ["/bin/sh", "-c", "/bin/sleep 0.35"]
+"#;
+    let graph = Arc::new(TargetGraph::from_toml_str(manifest)?);
+    let f1 = CanonicalPath::parse("src/a.txt")?;
+    let f2 = CanonicalPath::parse("src/b.txt")?;
+    let base_tree = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(f1.clone(), b"init\n".to_vec())]),
+    )
+    .await?;
+    let c0_tree = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([(f1.clone(), b"v1\n".to_vec())]),
+    )
+    .await?;
+    let c1_tree = commit_tree(
+        harness.cas.as_ref(),
+        &BTreeMap::from([
+            (f1.clone(), b"v1\n".to_vec()),
+            (f2.clone(), b"concurrent\n".to_vec()),
+        ]),
+    )
+    .await?;
+
+    let pipeline = Arc::new(OptimisticLandPipeline::new(
+        OptimisticQueueConfig::new(4).with_max_flaky_retries(0),
+        graph,
+        harness.action_cache.clone(),
+        harness.pool.clone(),
+        Arc::clone(&harness.cas) as Arc<dyn CasStore>,
+        harness.repo_id.clone(),
+        base_tree,
+    )?);
+
+    let _ = pipeline
+        .submit_candidate(BatchCommit::new(
+            make_commit_id("slow-0"),
+            base_tree,
+            c0_tree,
+            vec![f1],
+            "first",
+        ))
+        .await?;
+
+    let p_flush = Arc::clone(&pipeline);
+    let flush_task = tokio::spawn(async move { p_flush.flush_heavy_batch().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let start_submit = std::time::Instant::now();
+    let concurrent_gate = pipeline
+        .submit_candidate(BatchCommit::new(
+            make_commit_id("fast-1"),
+            c0_tree,
+            c1_tree,
+            vec![f2],
+            "concurrent",
+        ))
+        .await?;
+    let submit_elapsed = start_submit.elapsed();
+    assert!(matches!(
+        concurrent_gate,
+        CandidateGateOutcome::OptimisticallyLanded {
+            queue_position: 1,
+            ..
+        }
+    ));
+    assert!(
+        submit_elapsed < Duration::from_millis(250),
+        "submit_candidate blocked behind heavy flush for {submit_elapsed:?}"
+    );
+
+    let flush_out = flush_task.await??;
+    assert_eq!(flush_out.status, BatchStatus::Passed);
+    assert_eq!(flush_out.confirmed_tree, c0_tree);
+    assert_eq!(pipeline.pending_len(), 1);
+    assert_eq!(pipeline.optimistic_head_tree(), c1_tree);
 
     harness.pool.shutdown().await?;
     Ok(())

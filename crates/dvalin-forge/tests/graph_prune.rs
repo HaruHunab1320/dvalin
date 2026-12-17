@@ -890,3 +890,18 @@ proptest! {
         prop_assert_eq!(merkle_plan.changed_paths, delta_plan.changed_paths);
     }
 }
+
+#[test]
+fn default_toolchain_hash_probes_host_toolchain_deterministically() {
+    let first = dvalin_forge::graph::default_toolchain_hash();
+    let second = dvalin_forge::graph::default_toolchain_hash();
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 64);
+    assert!(
+        first
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    let legacy_static = blake3::hash(b"rustc-1.85-stable").to_hex().to_string();
+    assert_ne!(first, legacy_static);
+}

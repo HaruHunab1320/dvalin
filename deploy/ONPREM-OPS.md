@@ -23,7 +23,7 @@ Capacity rules of thumb:
 
 ## 2. NVMe, CoW Filesystems & Mount Options
 
-Place `/var/lib/dvalin` on a local NVMe filesystem supporting Copy-on-Write (`FICLONE` or `OverlayFS`):
+Place `/var/lib/dvalin` and `/var/lib/dvalin-worker` on local NVMe filesystems supporting Copy-on-Write (`FICLONE` or `OverlayFS`):
 
 ### Recommended: XFS with `reflink=1` (Linux `FICLONE`)
 
@@ -57,7 +57,14 @@ Apply with `sudo sysctl --system`.
 
 ---
 
-## 3. `cgroups v2` Delegation for `dvalin-worker`
+## 3. Privilege Separation, Worker Sandboxing & `cgroups v2` Delegation
+
+`dvalind` and `dvalin-worker` run under separate unprivileged OS users so untrusted build/test workloads executed inside `dvalin-worker` cannot read or mutate `dvalind`'s SQLite database (`meta.db`), issuer signing keys (`/etc/dvalin/keys`), or TLS private key (`/etc/dvalin/tls/dvalind.key.pem`):
+
+- **`dvalind.service`**: runs as `dvalin:dvalin` with `ReadWritePaths=/var/lib/dvalin` and exclusive access to `/etc/dvalin/keys` + `/etc/dvalin/tls`.
+- **`dvalin-worker.service`**: runs as `dvalin-worker:dvalin-worker` with `WorkingDirectory=/var/lib/dvalin-worker`, `StateDirectory=dvalin-worker`, `ReadWritePaths=/var/lib/dvalin-worker`, and `InaccessiblePaths=/var/lib/dvalin /etc/dvalin/keys /etc/dvalin/tls`.
+- Worker authentication uses a dedicated least-privilege token (`/etc/dvalin-worker/worker.token`, `0600`) minted with `read,write,worker` permissions (never `admin` or `land`), verifying `dvalind` against the public certificate at `/etc/dvalin/dvalind.crt.pem` (`0644`).
+- `dvalin-worker` enables `--require-isolation` (failing closed if Linux user/net/mount namespace isolation or `cgroups v2` setup fails), strips ambient host credentials at startup, and enforces an explicit `--env-ceiling PATH,HOME,LANG,LC_ALL,RUSTUP_HOME,CARGO_HOME`.
 
 `dvalin-worker.service` sets `Delegate=yes`, `CPUQuota=800%`, `MemoryMax=32G`, and `TasksMax=4096` so worker sandboxes run under a dedicated `cgroups v2` subtree.
 
@@ -98,11 +105,12 @@ sudo ./deploy/scripts/bootstrap-host.sh \
 ```
 
 This creates:
-- System user/group `dvalin:dvalin`
-- `/var/lib/dvalin/{cas,cache,workspaces,backups}` (`0700`)
+- System user/group `dvalin:dvalin` (control plane) and `dvalin-worker:dvalin-worker` (worker daemon)
+- `/var/lib/dvalin/{cas,cache,workspaces,backups}` (`0700`, owned by `dvalin:dvalin`)
+- `/var/lib/dvalin-worker/{cas,cache,workspaces}` (`0700`, owned by `dvalin-worker:dvalin-worker`)
 - `/etc/dvalin/keys/issuer.keypair.json` (`0600`), `/etc/dvalin/keys/issuer.pub.hex` (`0600`), and `/etc/dvalin/keys/bootstrap-token.json` (`0600`)
-- `/etc/dvalin/tls/dvalind.{crt,key}.pem` (`0600`)
-- `/etc/dvalin/dvalind.toml` (`0600`)
+- `/etc/dvalin/tls/dvalind.key.pem` (`0600`), `/etc/dvalin/dvalind.crt.pem` (`0644` public CA cert), and `/etc/dvalin/dvalind.toml` (`0600`)
+- `/etc/dvalin-worker/worker.token` (`0600`, owned by `dvalin-worker:dvalin-worker`, scoped `read,write,worker`)
 
 3. Install and start the hardened systemd units:
 
@@ -116,8 +124,8 @@ sudo systemctl enable --now dvalind.service dvalin-worker.service
 4. Verify health and metrics locally:
 
 ```bash
-curl --cacert /etc/dvalin/tls/dvalind.crt.pem https://127.0.0.1:8443/v1/health
-curl --cacert /etc/dvalin/tls/dvalind.crt.pem https://127.0.0.1:8443/metrics
+curl --cacert /etc/dvalin/dvalind.crt.pem https://127.0.0.1:8443/v1/health
+curl --cacert /etc/dvalin/dvalind.crt.pem https://127.0.0.1:8443/metrics
 ```
 
 > **Security note:** Both `/v1/health` and `/metrics` are unauthenticated so local health probes and Prometheus scrapers can reach them without capability tokens. Restrict port `8443` (or `/metrics`) to trusted loopback/internal scraper subnets via host firewall (`nftables`/`ufw`) or a local reverse proxy.

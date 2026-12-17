@@ -5,6 +5,7 @@ use core::fmt;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use dvalin_core::{CanonicalPath, DvalinError};
 use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -736,11 +737,46 @@ pub fn normalize_repo_path(raw: &str) -> Result<CanonicalPath> {
     })
 }
 
-/// Returns the deterministic fallback BLAKE3 hex digest used when neither `[forge]` nor a target
+/// Returns the host-probed fallback BLAKE3 hex digest used when neither `[forge]` nor a target
 /// specifies `toolchain_hash`.
+///
+/// Probes `rustc -vV` (falling back to `rustc --version` or a clean host OS/arch fallback when
+/// `rustc` is unavailable) and caches the result via [`OnceLock`].
 #[must_use]
 pub fn default_toolchain_hash() -> String {
-    blake3::hash(DEFAULT_TOOLCHAIN_DOMAIN).to_hex().to_string()
+    static DEFAULT_TOOLCHAIN_HASH: OnceLock<String> = OnceLock::new();
+
+    DEFAULT_TOOLCHAIN_HASH
+        .get_or_init(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(DEFAULT_TOOLCHAIN_DOMAIN);
+            hasher.update(std::env::consts::OS.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(std::env::consts::ARCH.as_bytes());
+            hasher.update(b"\0");
+
+            if let Ok(output) = std::process::Command::new("rustc").arg("-vV").output()
+                && output.status.success()
+                && !output.stdout.is_empty()
+            {
+                hasher.update(b"rustc-vV\0");
+                hasher.update(&output.stdout);
+            } else if let Ok(output) = std::process::Command::new("rustc")
+                .arg("--version")
+                .output()
+                && output.status.success()
+                && !output.stdout.is_empty()
+            {
+                hasher.update(b"rustc-version\0");
+                hasher.update(&output.stdout);
+            } else {
+                hasher.update(b"rustc-unavailable\0");
+                hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+            }
+
+            hasher.finalize().to_hex().to_string()
+        })
+        .clone()
 }
 
 /// Validates a target identifier against Forge naming rules.
