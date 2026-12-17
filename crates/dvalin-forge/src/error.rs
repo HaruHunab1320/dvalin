@@ -6,7 +6,9 @@ use thiserror::Error;
 use crate::action_cache::ActionCacheError;
 use crate::bisect::BisectError;
 use crate::dispatcher::DispatcherError;
+use crate::env_layer::EnvLayerError;
 use crate::hooks::HookError;
+use crate::lockfile::LockfileError;
 use crate::queue::QueueError;
 use crate::sandbox::WorkerError;
 
@@ -119,6 +121,20 @@ pub enum ForgeError {
     /// Worker coordinator dispatch, queue polling, or CAS synchronization error.
     #[error(transparent)]
     Dispatcher(Box<DispatcherError>),
+
+    /// Dependency lockfile analysis error.
+    #[error(transparent)]
+    Lockfile(#[from] LockfileError),
+
+    /// Shared environment layer caching or hydration error.
+    #[error(transparent)]
+    EnvLayer(Box<EnvLayerError>),
+}
+
+impl From<EnvLayerError> for ForgeError {
+    fn from(err: EnvLayerError) -> Self {
+        Self::EnvLayer(Box::new(err))
+    }
 }
 
 impl From<BisectError> for ForgeError {

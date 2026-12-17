@@ -3,9 +3,11 @@
 pub mod action_cache;
 pub mod bisect;
 pub mod dispatcher;
+pub mod env_layer;
 pub mod error;
 pub mod graph;
 pub mod hooks;
+pub mod lockfile;
 pub mod prune;
 pub mod queue;
 pub mod sandbox;
@@ -26,10 +28,15 @@ pub use dispatcher::{
     filter_safe_host_env, is_dangerous_env_key, load_token_from_file, parse_token_material,
     sanitize_env_ceiling,
 };
+pub use env_layer::{
+    DEFAULT_MAX_ENV_LAYER_BYTES, ENV_LAYER_DOMAIN_PREFIX, EnvLayerError, EnvLayerKey,
+};
 pub use error::{ForgeError, Result};
 pub use graph::{
-    DEFAULT_CONFIG_PATH, ForgeConfig, ForgeMetadata, TargetConfig, TargetGraph, TargetSpec,
-    TargetTier, default_toolchain_hash, normalize_repo_path, validate_target_name,
+    DEFAULT_CONFIG_PATH, DEFAULT_LOCKFILE_MAX_BYTES, EnvLayerConfig, EnvLayerMode, EnvLayerSpec,
+    ForgeConfig, ForgeMetadata, LockfileConfig, LockfileKind, LockfileSpec, TargetConfig,
+    TargetGraph, TargetLockfileBinding, TargetSpec, TargetTier, default_toolchain_hash,
+    normalize_repo_path, validate_target_name,
 };
 pub use hooks::{
     ConflictFileDiff, ConflictHookPayload, ConflictHookResponse, ConflictResolutionDecision,
@@ -38,6 +45,10 @@ pub use hooks::{
     FallbackDisposition, HOOK_SCHEMA_VERSION, HookDispatcher, HookError, HookKind, HookOutcome,
     HookPolicy, HookTransport, MAX_HOOK_RESPONSE_BYTES, MAX_HOOK_RETRIES,
     PAYLOAD_FILE_ARG_PLACEHOLDER, PAYLOAD_FILE_ENV_VAR, ProposedFilePatch, TriageDisposition,
+};
+pub use lockfile::{
+    GenericLockfileAnalyzer, LOCKFILE_IMPORTER_DOMAIN, LockfileAnalyzer, LockfileDigestMap,
+    LockfileError, LockfileRegistry,
 };
 pub use prune::{AffectedPruner, PrunePlan, compute_target_digest, hash_to_blob_id};
 pub use queue::{

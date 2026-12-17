@@ -556,6 +556,8 @@ fn scale_benchmark_100_targets_10000_files_prunes_under_10ms() -> Result<(), Box
                 env_allowlist: Vec::new(),
                 outputs: Vec::new(),
                 timeout_secs: Some(60),
+                lockfile: None,
+                env_layers: Vec::new(),
             },
         );
 
@@ -593,6 +595,7 @@ fn scale_benchmark_100_targets_10000_files_prunes_under_10ms() -> Result<(), Box
 
     let graph = TargetGraph::from_config(ForgeConfig {
         forge: ForgeMetadata::default(),
+        env_layers: BTreeMap::new(),
         targets: targets_map,
     })?;
     let pruner = AffectedPruner::new(&graph);
@@ -723,6 +726,8 @@ proptest! {
                 env_allowlist: Vec::new(),
                 outputs: Vec::new(),
                 timeout_secs: None,
+                lockfile: None,
+                env_layers: Vec::new(),
             };
             targets_a.insert(name.clone(), cfg);
             ordered_for_array.push((name.clone(), rev_deps, sources.clone(), *tier));
@@ -741,6 +746,7 @@ proptest! {
 
         let graph_a = TargetGraph::from_config(ForgeConfig {
             forge: ForgeMetadata::default(),
+            env_layers: BTreeMap::new(),
             targets: targets_a,
         })?;
         let graph_b = TargetGraph::from_toml_str(&toml_array)?;
@@ -787,12 +793,15 @@ proptest! {
                     env_allowlist: Vec::new(),
                     outputs: Vec::new(),
                     timeout_secs: None,
+                    lockfile: None,
+                    env_layers: Vec::new(),
                 },
             );
         }
 
         let graph = TargetGraph::from_config(ForgeConfig {
             forge: ForgeMetadata::default(),
+            env_layers: BTreeMap::new(),
             targets,
         })?;
         let pruner = AffectedPruner::new(&graph);
@@ -862,12 +871,15 @@ proptest! {
                     env_allowlist: Vec::new(),
                     outputs: Vec::new(),
                     timeout_secs: None,
+                    lockfile: None,
+                    env_layers: Vec::new(),
                 },
             );
         }
 
         let graph = TargetGraph::from_config(ForgeConfig {
             forge: ForgeMetadata::default(),
+            env_layers: BTreeMap::new(),
             targets,
         })?;
         let pruner = AffectedPruner::new(&graph);

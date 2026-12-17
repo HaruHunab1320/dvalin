@@ -217,6 +217,28 @@ impl ActionKey {
             update_len_prefixed(&mut hasher, v.as_bytes(), "env value")?;
         }
 
+        match input.importer_dep_digest {
+            None => {
+                hasher.update(&[0x00]);
+            }
+            Some(digest) => {
+                hasher.update(&[0x01]);
+                hasher.update(digest.as_bytes());
+            }
+        }
+
+        let mut sorted_layers: Vec<(&str, &[u8; DIGEST_LEN])> = input
+            .env_layer_keys
+            .iter()
+            .map(|(name, digest)| (name.as_str(), digest.as_bytes()))
+            .collect();
+        sorted_layers.sort_unstable();
+        update_u32_len(&mut hasher, sorted_layers.len(), "env_layer_keys count")?;
+        for (layer_name, digest_bytes) in sorted_layers {
+            update_len_prefixed(&mut hasher, layer_name.as_bytes(), "env_layer_name")?;
+            hasher.update(digest_bytes);
+        }
+
         Ok(Self(*hasher.finalize().as_bytes()))
     }
 }
@@ -315,6 +337,12 @@ pub struct ActionKeyInput {
     pub env_allowlist: Vec<String>,
     /// Provided environment map; any key absent from `env_allowlist` is strictly ignored.
     pub env: BTreeMap<String, String>,
+    /// Optional resolved dependency-lockfile importer digest mixed into cache key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importer_dep_digest: Option<BlobId>,
+    /// Optional sorted/unsorted `(layer_name, env_layer_key)` digests bound into cache key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_layer_keys: Vec<(String, BlobId)>,
 }
 
 fn default_target_abi() -> String {
@@ -353,7 +381,29 @@ impl ActionKeyInput {
             command: command.into_iter().map(Into::into).collect(),
             env_allowlist: Vec::new(),
             env: BTreeMap::new(),
+            importer_dep_digest: None,
+            env_layer_keys: Vec::new(),
         }
+    }
+
+    /// Sets the optional resolved dependency-lockfile importer digest mixed into [`ActionKey`].
+    #[must_use]
+    pub const fn with_importer_dep_digest(mut self, digest: Option<BlobId>) -> Self {
+        self.importer_dep_digest = digest;
+        self
+    }
+
+    /// Sets shared environment layer `(layer_name, layer_key)` bindings mixed into [`ActionKey`].
+    #[must_use]
+    pub fn with_env_layer_keys(
+        mut self,
+        layers: impl IntoIterator<Item = (impl Into<String>, BlobId)>,
+    ) -> Self {
+        self.env_layer_keys = layers
+            .into_iter()
+            .map(|(name, digest)| (name.into(), digest))
+            .collect();
+        self
     }
 
     /// Sets the target platform `(target_os, target_arch, target_abi)` tuple.
@@ -1934,4 +1984,45 @@ fn push_child_frame(
         ancestors: child_ancestors,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn action_key_mixes_importer_dep_digest_and_env_layer_keys() -> TestResult {
+        let merkle = BlobId::hash_bytes(b"src");
+        let base = ActionKeyInput::new("//pkg:a", merkle, "tc-v1", ["pnpm", "test"]);
+        let key_none = base.compute_key()?;
+
+        let d1 = BlobId::hash_bytes(b"dep-v1");
+        let d2 = BlobId::hash_bytes(b"dep-v2");
+        let key_dep1 = base
+            .clone()
+            .with_importer_dep_digest(Some(d1))
+            .compute_key()?;
+        let key_dep2 = base
+            .clone()
+            .with_importer_dep_digest(Some(d2))
+            .compute_key()?;
+        assert_ne!(key_none, key_dep1);
+        assert_ne!(key_dep1, key_dep2);
+
+        let l1 = BlobId::hash_bytes(b"layer-1");
+        let l2 = BlobId::hash_bytes(b"layer-2");
+        let key_layers_a = base
+            .clone()
+            .with_env_layer_keys([("js", l1), ("py", l2)])
+            .compute_key()?;
+        let key_layers_b = base
+            .with_env_layer_keys([("py", l2), ("js", l1)])
+            .compute_key()?;
+        assert_eq!(key_layers_a, key_layers_b);
+        assert_ne!(key_none, key_layers_a);
+
+        Ok(())
+    }
 }

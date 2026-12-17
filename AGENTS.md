@@ -20,7 +20,7 @@ To support concurrent development across parallel lanes without merge conflicts 
 | `dvalin-cas` | lib | NVMe sharded BLAKE3 + zstd CAS, LRU cache, streaming, `ColdStore` | `dvalin-core` |
 | `dvalin-store` | lib | Embedded SQLite WAL `MetadataStore`, changeset WAL, CAS refs | `dvalin-core` |
 | `dvalin-workspace` | lib | Cross-platform CoW workspaces (`clonefile`, `FICLONE`, OverlayFS), `O(edited)` status | `dvalin-core` |
-| `dvalin-server` | lib + `dvalind` bin | HTTP/2 + `rustls` daemon, Ed25519 auth/RBAC, server-side VCS ops | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-store` |
+| `dvalin-server` | lib + `dvalind` bin | HTTP/2 + `rustls` daemon, Ed25519 auth/RBAC, server-side VCS ops | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-store`, `dvalin-git-bridge` |
 | `dvalin-cli` | lib + `dvalin` bin | Human + `--json`/NDJSON CLI client | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-workspace` |
 | `dvalin-forge` | lib | Target graph, Merkle affected pruner, Action Cache, workers, bisect, hooks | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-store`, `dvalin-workspace` |
 | `dvalin-git-bridge` | lib | Bidirectional Git importer and async mirror exporter | `dvalin-core`, `dvalin-cas`, `dvalin-store` |

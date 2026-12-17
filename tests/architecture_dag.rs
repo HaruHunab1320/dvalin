@@ -23,7 +23,13 @@ const ALLOWED_INTERNAL_DEPS: &[(&str, &[&str])] = &[
     ("dvalin-workspace", &["dvalin-core"]),
     (
         "dvalin-server",
-        &["dvalin-core", "dvalin-proto", "dvalin-cas", "dvalin-store"],
+        &[
+            "dvalin-core",
+            "dvalin-proto",
+            "dvalin-cas",
+            "dvalin-store",
+            "dvalin-git-bridge",
+        ],
     ),
     (
         "dvalin-cli",

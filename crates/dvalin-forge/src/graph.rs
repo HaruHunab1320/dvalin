@@ -16,8 +16,208 @@ use crate::error::{ForgeError, Result};
 /// Default repository-relative path to the Forge manifest.
 pub const DEFAULT_CONFIG_PATH: &str = "dvalin.toml";
 
+/// Default maximum uncompressed size accepted by built-in lockfile analyzers (`64 MiB`).
+pub const DEFAULT_LOCKFILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 const DEFAULT_TOOLCHAIN_DOMAIN: &[u8] = b"dvalin:forge:toolchain:default:v1\0";
 const MAX_TARGET_NAME_LEN: usize = 128;
+
+/// Ecosystem lockfile analyzer format configured under `[forge.lockfiles.<alias>]`.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LockfileKind {
+    /// `pnpm-lock.yaml` (`v6` and `v9`).
+    Pnpm,
+    /// `Cargo.lock` (`v3` and `v4`).
+    Cargo,
+    /// `package-lock.json` (`v2` and `v3`).
+    Npm,
+    /// Python `uv.lock` (`v1`).
+    Uv,
+    /// Generic whole-file `BLAKE3` fallback analyzer.
+    #[default]
+    Generic,
+}
+
+impl fmt::Display for LockfileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pnpm => f.write_str("pnpm"),
+            Self::Cargo => f.write_str("cargo"),
+            Self::Npm => f.write_str("npm"),
+            Self::Uv => f.write_str("uv"),
+            Self::Generic => f.write_str("generic"),
+        }
+    }
+}
+
+impl FromStr for LockfileKind {
+    type Err = ForgeError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pnpm" => Ok(Self::Pnpm),
+            "cargo" => Ok(Self::Cargo),
+            "npm" => Ok(Self::Npm),
+            "uv" => Ok(Self::Uv),
+            "generic" => Ok(Self::Generic),
+            other => Err(ForgeError::InvalidGraph(format!(
+                "unknown lockfile kind `{other}` (expected `pnpm`, `cargo`, `npm`, `uv`, or `generic`)"
+            ))),
+        }
+    }
+}
+
+/// Raw lockfile analyzer declaration from `[forge.lockfiles.<alias>]` in `dvalin.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockfileConfig {
+    /// Lockfile format (`pnpm`, `cargo`, `npm`, `uv`, or `generic`).
+    pub kind: LockfileKind,
+    /// Canonical repository-relative path to the lockfile (e.g., `"pnpm-lock.yaml"`).
+    pub path: String,
+    /// Optional maximum byte size accepted before failing closed (`64 MiB` by default).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+/// Validated lockfile declaration attached to a [`TargetGraph`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockfileSpec {
+    /// Lockfile alias key from `[forge.lockfiles.<alias>]`.
+    pub alias: String,
+    /// Ecosystem lockfile analyzer format.
+    pub kind: LockfileKind,
+    /// Validated repository-relative lockfile path.
+    pub path: CanonicalPath,
+    /// Maximum byte size accepted before failing closed.
+    pub max_bytes: usize,
+}
+
+/// Binding associating a [`TargetSpec`] with a declared lockfile importer or workspace member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetLockfileBinding {
+    /// Lockfile alias declared under `[forge.lockfiles.<name>]`.
+    pub name: String,
+    /// Importer path (e.g., `"."`, `"packages/web"`) or crate/member name (e.g., `"dvalin-core"`).
+    pub importer: String,
+}
+
+/// Mount mode controlling write permissions after hydrating a shared [`EnvLayerSpec`].
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvLayerMode {
+    /// Hydrate writable Copy-on-Write directories into the ephemeral job workspace.
+    #[default]
+    #[serde(alias = "CoW", alias = "COW")]
+    Cow,
+    /// Hydrate Copy-on-Write directories marked read-only (`0o555`) during target execution.
+    #[serde(rename = "readonly", alias = "read-only", alias = "read_only")]
+    ReadOnly,
+}
+
+impl fmt::Display for EnvLayerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cow => f.write_str("cow"),
+            Self::ReadOnly => f.write_str("readonly"),
+        }
+    }
+}
+
+impl FromStr for EnvLayerMode {
+    type Err = ForgeError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cow" => Ok(Self::Cow),
+            "readonly" | "read_only" | "read-only" => Ok(Self::ReadOnly),
+            other => Err(ForgeError::InvalidGraph(format!(
+                "unknown env layer mode `{other}` (expected `cow` or `readonly`)"
+            ))),
+        }
+    }
+}
+
+/// Raw shared host environment layer definition from `[env_layers.<name>]` in `dvalin.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvLayerConfig {
+    /// Repository-relative glob patterns matching input manifest/lockfile files keyed into `EnvLayerKey`.
+    pub key_files: Vec<String>,
+    /// Non-empty command argv invoked inside a sandboxed checkout to populate `mount_paths`.
+    pub install_command: Vec<String>,
+    /// Repository-relative directories or workspace globs (e.g., `["node_modules"]`, `["packages/*/node_modules"]`).
+    pub mount_paths: Vec<String>,
+    /// Ephemeral workspace mount permissions (`cow` or `readonly`).
+    pub mode: EnvLayerMode,
+    /// Requested host environment variable names forwarded during install (strictly intersected with ceiling).
+    pub env_allowlist: Vec<String>,
+    /// Optional installation timeout override in seconds.
+    pub timeout_secs: Option<u64>,
+    /// Optional toolchain digest overriding `[forge].toolchain_hash`.
+    pub toolchain_hash: Option<String>,
+}
+
+/// Validated shared host environment layer specification inside a [`TargetGraph`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvLayerSpec {
+    /// Unique validated layer identifier.
+    pub name: String,
+    /// Normalized repository-relative key file glob patterns.
+    pub key_files: Vec<String>,
+    /// Non-empty installation command argv vector.
+    pub install_command: Vec<String>,
+    /// Normalized repository-relative mount path or glob patterns.
+    pub mount_paths: Vec<String>,
+    /// Mount mode (`Cow` or `ReadOnly`).
+    pub mode: EnvLayerMode,
+    /// Requested host environment allowlist names.
+    pub env_allowlist: Vec<String>,
+    /// Effective installation timeout in seconds (`layer.timeout_secs` or `[forge].default_timeout_secs`).
+    pub timeout_secs: Option<u64>,
+    /// Resolved toolchain digest (`layer.toolchain_hash` or `[forge]` default).
+    pub toolchain_hash: String,
+}
+
+impl EnvLayerSpec {
+    /// Compiles `self.key_files` into a [`GlobSet`] using `literal_separator = true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::InvalidGlob`] if any pattern cannot compile.
+    pub fn compile_key_files_matcher(&self) -> Result<GlobSet> {
+        let mut builder = GlobSetBuilder::new();
+        for pattern in &self.key_files {
+            let glob = GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|source| ForgeError::InvalidGlob {
+                    target: self.name.clone(),
+                    pattern: pattern.clone(),
+                    source,
+                })?;
+            builder.add(glob);
+        }
+        builder.build().map_err(|source| ForgeError::InvalidGlob {
+            target: self.name.clone(),
+            pattern: self.key_files.join(", "),
+            source,
+        })
+    }
+
+    /// Returns `true` if `path` matches any configured `key_files` pattern on this layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::InvalidGlob`] if glob compilation fails.
+    pub fn matches_key_file(&self, path: &CanonicalPath) -> Result<bool> {
+        Ok(self.compile_key_files_matcher()?.is_match(path.as_str()))
+    }
+}
 
 /// Execution scheduling tier for a CI target.
 #[derive(
@@ -69,10 +269,13 @@ pub struct ForgeMetadata {
     pub default_timeout_secs: Option<u64>,
     /// Optional repository-relative path of the Forge config file (defaults to `dvalin.toml`).
     pub config_path: Option<String>,
+    /// Declarative dependency lockfile analyzers keyed by alias (`[forge.lockfiles.<alias>]`).
+    #[serde(default)]
+    pub lockfiles: BTreeMap<String, LockfileConfig>,
 }
 
 /// Raw target definition deserialized from `[targets.<name>]` in `dvalin.toml`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetConfig {
     /// Scheduling tier (`fast` or `heavy`; defaults to `fast`).
     #[serde(default)]
@@ -95,6 +298,12 @@ pub struct TargetConfig {
     pub outputs: Vec<String>,
     /// Optional execution timeout in seconds.
     pub timeout_secs: Option<u64>,
+    /// Optional lockfile importer binding (`[targets.<name>.lockfile]`).
+    #[serde(default)]
+    pub lockfile: Option<TargetLockfileBinding>,
+    /// Names of declared `[env_layers.<layer>]` hydrated prior to running this target.
+    #[serde(default)]
+    pub env_layers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +349,8 @@ where
 pub struct ForgeConfig {
     /// Global Forge defaults (`[forge]`).
     pub forge: ForgeMetadata,
+    /// Shared host environment layer definitions (`[env_layers.<name>]`).
+    pub env_layers: BTreeMap<String, EnvLayerConfig>,
     /// Map of target name to target configuration (`[targets.<name>]` or `[[targets]]`).
     #[serde(deserialize_with = "deserialize_targets")]
     pub targets: BTreeMap<String, TargetConfig>,
@@ -187,6 +398,12 @@ pub struct TargetSpec {
     pub outputs: Vec<String>,
     /// Effective timeout in seconds (`target.timeout_secs` or `[forge].default_timeout_secs`).
     pub timeout_secs: Option<u64>,
+    /// Optional lockfile importer binding (`[targets.<name>.lockfile]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<TargetLockfileBinding>,
+    /// Names of shared `[env_layers.<layer>]` hydrated before running this target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_layers: Vec<String>,
 }
 
 /// Compiled glob index partitioned by exact literals and static directory prefixes so path
@@ -426,6 +643,10 @@ impl SourceGlobIndex {
 pub struct TargetGraph {
     metadata: ForgeMetadata,
     config_path: Option<CanonicalPath>,
+    lockfiles: BTreeMap<String, LockfileSpec>,
+    lockfile_paths: BTreeMap<CanonicalPath, String>,
+    targets_by_lockfile: BTreeMap<String, Vec<usize>>,
+    env_layers: BTreeMap<String, EnvLayerSpec>,
     targets: Vec<TargetSpec>,
     name_to_idx: BTreeMap<String, usize>,
     dependencies_names: Vec<Vec<String>>,
@@ -470,7 +691,8 @@ impl TargetGraph {
     /// - [`ForgeError::InvalidGlob`] if any source or output glob pattern fails compilation
     /// - [`ForgeError::DependencyCycle`] if any dependency cycle is present
     /// - [`ForgeError::InvalidPath`] if `[forge].config_path` is invalid
-    pub fn from_config(config: ForgeConfig) -> Result<Self> {
+    pub fn from_config(mut config: ForgeConfig) -> Result<Self> {
+        let raw_lockfiles = std::mem::take(&mut config.forge.lockfiles);
         let metadata = validate_metadata(config.forge)?;
         let config_path = metadata
             .config_path
@@ -483,10 +705,18 @@ impl TargetGraph {
             .clone()
             .unwrap_or_else(default_toolchain_hash);
 
+        let (lockfiles, lockfile_paths) = validate_lockfiles(raw_lockfiles)?;
+        let env_layers = validate_env_layers(
+            config.env_layers,
+            &default_toolchain,
+            metadata.default_timeout_secs,
+        )?;
+
         let mut targets = Vec::with_capacity(config.targets.len());
         let mut name_to_idx = BTreeMap::new();
         let mut raw_deps_per_target = Vec::with_capacity(config.targets.len());
         let mut compiled_globs: BTreeMap<String, (Glob, Vec<usize>)> = BTreeMap::new();
+        let mut targets_by_lockfile: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
         for (idx, (name, raw)) in config.targets.into_iter().enumerate() {
             validate_target_name(&name)?;
@@ -495,9 +725,17 @@ impl TargetGraph {
                 raw,
                 &default_toolchain,
                 metadata.default_timeout_secs,
+                &lockfiles,
+                &env_layers,
                 &mut compiled_globs,
                 idx,
             )?;
+            if let Some(binding) = &spec.lockfile {
+                targets_by_lockfile
+                    .entry(binding.name.clone())
+                    .or_default()
+                    .push(idx);
+            }
             raw_deps_per_target.push(spec.deps.clone());
             name_to_idx.insert(name, idx);
             targets.push(spec);
@@ -514,6 +752,10 @@ impl TargetGraph {
         Ok(Self {
             metadata,
             config_path,
+            lockfiles,
+            lockfile_paths,
+            targets_by_lockfile,
+            env_layers,
             targets,
             name_to_idx,
             dependencies_names,
@@ -523,6 +765,46 @@ impl TargetGraph {
             topo_indices,
             source_index,
         })
+    }
+
+    /// Returns declared `[forge.lockfiles]` specs keyed by alias.
+    #[must_use]
+    pub const fn lockfiles(&self) -> &BTreeMap<String, LockfileSpec> {
+        &self.lockfiles
+    }
+
+    /// Looks up a declared lockfile specification by alias.
+    #[must_use]
+    pub fn lockfile(&self, alias: &str) -> Option<&LockfileSpec> {
+        self.lockfiles.get(alias)
+    }
+
+    /// Looks up a declared lockfile specification matching canonical repository `path`.
+    #[must_use]
+    pub fn lockfile_by_path(&self, path: &CanonicalPath) -> Option<&LockfileSpec> {
+        self.lockfile_paths
+            .get(path)
+            .and_then(|alias| self.lockfiles.get(alias))
+    }
+
+    /// Returns target indices (into [`TargetGraph::targets`]) bound to lockfile `alias`.
+    #[must_use]
+    pub fn targets_for_lockfile(&self, alias: &str) -> &[usize] {
+        self.targets_by_lockfile
+            .get(alias)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns declared `[env_layers]` specs keyed by layer name.
+    #[must_use]
+    pub const fn env_layers(&self) -> &BTreeMap<String, EnvLayerSpec> {
+        &self.env_layers
+    }
+
+    /// Looks up a shared environment layer specification by name.
+    #[must_use]
+    pub fn env_layer(&self, name: &str) -> Option<&EnvLayerSpec> {
+        self.env_layers.get(name)
     }
 
     /// Returns global Forge metadata from `[forge]`.
@@ -829,11 +1111,224 @@ fn validate_metadata(metadata: ForgeMetadata) -> Result<ForgeMetadata> {
     Ok(metadata)
 }
 
+fn validate_lockfiles(
+    raw: BTreeMap<String, LockfileConfig>,
+) -> Result<(
+    BTreeMap<String, LockfileSpec>,
+    BTreeMap<CanonicalPath, String>,
+)> {
+    let mut specs = BTreeMap::new();
+    let mut by_path = BTreeMap::new();
+
+    for (alias, cfg) in raw {
+        validate_target_name(&alias)?;
+        let path = normalize_repo_path(&cfg.path)?;
+        let max_bytes = cfg.max_bytes.unwrap_or(DEFAULT_LOCKFILE_MAX_BYTES);
+        if max_bytes == 0 {
+            return Err(ForgeError::InvalidGraph(format!(
+                "`[forge.lockfiles.{alias}].max_bytes` must be greater than zero"
+            )));
+        }
+        if let Some(existing_alias) = by_path.insert(path.clone(), alias.clone()) {
+            return Err(ForgeError::InvalidGraph(format!(
+                "lockfiles `{existing_alias}` and `{alias}` refer to duplicate path `{path}`"
+            )));
+        }
+        specs.insert(
+            alias.clone(),
+            LockfileSpec {
+                alias,
+                kind: cfg.kind,
+                path,
+                max_bytes,
+            },
+        );
+    }
+
+    Ok((specs, by_path))
+}
+
+fn validate_env_layers(
+    raw: BTreeMap<String, EnvLayerConfig>,
+    default_toolchain: &str,
+    default_timeout_secs: Option<u64>,
+) -> Result<BTreeMap<String, EnvLayerSpec>> {
+    let mut specs = BTreeMap::new();
+
+    for (name, cfg) in raw {
+        validate_target_name(&name)?;
+        if cfg.key_files.is_empty() {
+            return Err(ForgeError::InvalidGraph(format!(
+                "`[env_layers.{name}].key_files` must not be empty"
+            )));
+        }
+        if cfg.install_command.is_empty() || cfg.install_command[0].trim().is_empty() {
+            return Err(ForgeError::InvalidGraph(format!(
+                "`[env_layers.{name}].install_command` must have a non-blank executable"
+            )));
+        }
+        if cfg.mount_paths.is_empty() {
+            return Err(ForgeError::InvalidGraph(format!(
+                "`[env_layers.{name}].mount_paths` must not be empty"
+            )));
+        }
+        if cfg.timeout_secs == Some(0) {
+            return Err(ForgeError::InvalidGraph(format!(
+                "`[env_layers.{name}].timeout_secs` must be greater than zero"
+            )));
+        }
+        validate_env_allowlist_entries(&name, &cfg.env_allowlist)?;
+
+        let toolchain_hash = match cfg.toolchain_hash {
+            Some(hash) => {
+                if hash.trim().is_empty() {
+                    return Err(ForgeError::InvalidGraph(format!(
+                        "`[env_layers.{name}].toolchain_hash` must not be blank"
+                    )));
+                }
+                hash
+            }
+            None => default_toolchain.to_owned(),
+        };
+
+        let mut normalized_keys = Vec::with_capacity(cfg.key_files.len());
+        for pattern in cfg.key_files {
+            let (norm, _glob) = compile_glob_pattern(&name, &pattern)?;
+            normalized_keys.push(norm);
+        }
+
+        let mut normalized_mounts = Vec::with_capacity(cfg.mount_paths.len());
+        for mount in cfg.mount_paths {
+            let norm = validate_mount_pattern(&name, &mount)?;
+            normalized_mounts.push(norm);
+        }
+
+        specs.insert(
+            name.clone(),
+            EnvLayerSpec {
+                name,
+                key_files: normalized_keys,
+                install_command: cfg.install_command,
+                mount_paths: normalized_mounts,
+                mode: cfg.mode,
+                env_allowlist: cfg.env_allowlist,
+                timeout_secs: cfg.timeout_secs.or(default_timeout_secs),
+                toolchain_hash,
+            },
+        );
+    }
+
+    Ok(specs)
+}
+
+fn validate_env_allowlist_entries(owner: &str, allowlist: &[String]) -> Result<()> {
+    for env_var in allowlist {
+        if env_var.trim().is_empty() || env_var.contains('=') || env_var.contains('\0') {
+            return Err(ForgeError::InvalidTarget {
+                target: owner.to_owned(),
+                reason: format!("invalid environment variable `{env_var}` in `env_allowlist`"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_mount_pattern(layer: &str, raw: &str) -> Result<String> {
+    let (norm, _glob) = compile_glob_pattern(layer, raw)?;
+    if norm == "."
+        || norm
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ForgeError::InvalidPath {
+            path: raw.to_owned(),
+            reason: format!(
+                "env layer `{layer}` mount_path `{raw}` cannot be `.`, empty segment, or contain `..`"
+            ),
+        });
+    }
+    Ok(norm)
+}
+
+fn resolve_target_lockfile(
+    target: &str,
+    binding: TargetLockfileBinding,
+    lockfiles: &BTreeMap<String, LockfileSpec>,
+) -> Result<TargetLockfileBinding> {
+    let Some(spec) = lockfiles.get(&binding.name) else {
+        return Err(ForgeError::InvalidTarget {
+            target: target.to_owned(),
+            reason: format!(
+                "lockfile alias `{}` is not declared under `[forge.lockfiles]`",
+                binding.name
+            ),
+        });
+    };
+    let importer = normalize_importer_id(target, spec.kind, &binding.importer)?;
+    Ok(TargetLockfileBinding {
+        name: binding.name,
+        importer,
+    })
+}
+
+fn normalize_importer_id(target: &str, kind: LockfileKind, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || trimmed == "./"
+    {
+        return Err(ForgeError::InvalidTarget {
+            target: target.to_owned(),
+            reason: format!("invalid lockfile `{kind}` importer `{raw}`"),
+        });
+    }
+    if trimmed == "." {
+        return Ok(".".to_owned());
+    }
+    let normalized = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let normalized = normalized.trim_end_matches('/');
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains("//")
+        || normalized.split('/').any(|seg| seg == "..")
+    {
+        return Err(ForgeError::InvalidTarget {
+            target: target.to_owned(),
+            reason: format!("invalid lockfile `{kind}` importer `{raw}`"),
+        });
+    }
+    Ok(normalized.to_owned())
+}
+
+fn resolve_target_env_layers(
+    target: &str,
+    layer_names: Vec<String>,
+    layers: &BTreeMap<String, EnvLayerSpec>,
+) -> Result<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(layer_names.len());
+    for name in layer_names {
+        if !layers.contains_key(&name) {
+            return Err(ForgeError::InvalidTarget {
+                target: target.to_owned(),
+                reason: format!("env_layer `{name}` is not declared under `[env_layers]`"),
+            });
+        }
+        if seen.insert(name.clone()) {
+            resolved.push(name);
+        }
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_and_resolve_target(
     name: &str,
     raw: TargetConfig,
     default_toolchain: &str,
     default_timeout_secs: Option<u64>,
+    lockfiles: &BTreeMap<String, LockfileSpec>,
+    declared_layers: &BTreeMap<String, EnvLayerSpec>,
     compiled_globs: &mut BTreeMap<String, (Glob, Vec<usize>)>,
     target_idx: usize,
 ) -> Result<TargetSpec> {
@@ -869,14 +1364,7 @@ fn validate_and_resolve_target(
         None => default_toolchain.to_owned(),
     };
 
-    for env_var in &raw.env_allowlist {
-        if env_var.trim().is_empty() || env_var.contains('=') || env_var.contains('\0') {
-            return Err(ForgeError::InvalidTarget {
-                target: name.to_owned(),
-                reason: format!("invalid environment variable `{env_var}` in `env_allowlist`"),
-            });
-        }
-    }
+    validate_env_allowlist_entries(name, &raw.env_allowlist)?;
 
     let mut normalized_sources = Vec::with_capacity(raw.sources.len());
     for pattern in raw.sources {
@@ -896,6 +1384,12 @@ fn validate_and_resolve_target(
         normalized_outputs.push(norm);
     }
 
+    let lockfile = raw
+        .lockfile
+        .map(|binding| resolve_target_lockfile(name, binding, lockfiles))
+        .transpose()?;
+    let env_layers = resolve_target_env_layers(name, raw.env_layers, declared_layers)?;
+
     let unique_deps: BTreeSet<String> = raw.deps.into_iter().collect();
     let deps: Vec<String> = unique_deps.into_iter().collect();
 
@@ -909,6 +1403,8 @@ fn validate_and_resolve_target(
         env_allowlist: raw.env_allowlist,
         outputs: normalized_outputs,
         timeout_secs: raw.timeout_secs.or(default_timeout_secs),
+        lockfile,
+        env_layers,
     })
 }
 
@@ -1108,4 +1604,109 @@ fn static_glob_dir_prefix(pattern: &str) -> (bool, Option<&str>) {
         .map(|pos| &pattern[..pos])
         .filter(|p| !p.ends_with('/') && !p.contains("//"));
     (false, prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn parses_lockfiles_and_env_layers_and_rejects_invalid_bindings() -> TestResult {
+        let toml = r#"
+[forge]
+toolchain_hash = "tc-v1"
+default_timeout_secs = 90
+
+[forge.lockfiles.pnpm]
+kind = "pnpm"
+path = "./pnpm-lock.yaml"
+
+[forge.lockfiles.rust]
+kind = "cargo"
+path = "Cargo.lock"
+max_bytes = 1048576
+
+[env_layers.js-deps]
+key_files = ["./pnpm-lock.yaml", "package.json", "packages/*/package.json"]
+install_command = ["pnpm", "install", "--frozen-lockfile"]
+mount_paths = ["./node_modules", "packages/*/node_modules"]
+mode = "readonly"
+env_allowlist = ["PATH", "HOME"]
+
+[targets.web]
+sources = ["packages/web/src/**/*.ts"]
+command = ["pnpm", "--filter", "web", "test"]
+env_layers = ["js-deps", "js-deps"]
+
+[targets.web.lockfile]
+name = "pnpm"
+importer = "./packages/web/"
+"#;
+
+        let graph = TargetGraph::from_toml_str(toml)?;
+        let pnpm = graph.lockfile("pnpm").ok_or("missing pnpm lockfile")?;
+        assert_eq!(pnpm.kind, LockfileKind::Pnpm);
+        assert_eq!(pnpm.path.as_str(), "pnpm-lock.yaml");
+        assert_eq!(pnpm.max_bytes, DEFAULT_LOCKFILE_MAX_BYTES);
+        assert!(
+            graph
+                .lockfile_by_path(&CanonicalPath::parse("Cargo.lock")?)
+                .is_some()
+        );
+        assert_eq!(graph.targets_for_lockfile("pnpm"), &[0]);
+
+        let web = graph.get("web").ok_or("missing web target")?;
+        assert_eq!(
+            web.lockfile,
+            Some(TargetLockfileBinding {
+                name: "pnpm".to_owned(),
+                importer: "packages/web".to_owned(),
+            })
+        );
+        assert_eq!(web.env_layers, vec!["js-deps".to_owned()]);
+
+        let layer = graph.env_layer("js-deps").ok_or("missing js-deps layer")?;
+        assert_eq!(layer.mode, EnvLayerMode::ReadOnly);
+        assert_eq!(layer.timeout_secs, Some(90));
+        assert_eq!(layer.toolchain_hash, "tc-v1");
+        assert_eq!(
+            layer.mount_paths,
+            vec![
+                "node_modules".to_owned(),
+                "packages/*/node_modules".to_owned()
+            ]
+        );
+        assert!(layer.matches_key_file(&CanonicalPath::parse("packages/web/package.json")?)?);
+        assert!(!layer.matches_key_file(&CanonicalPath::parse("packages/web/src/index.ts")?)?);
+
+        // Reject unknown lockfile alias or env layer or traversing mount_path.
+        let bad_lockfile = r#"
+[targets.app]
+command = ["true"]
+[targets.app.lockfile]
+name = "missing"
+importer = "."
+"#;
+        assert!(matches!(
+            TargetGraph::from_toml_str(bad_lockfile),
+            Err(ForgeError::InvalidTarget { .. })
+        ));
+
+        let bad_mount = r#"
+[env_layers.escape]
+key_files = ["pnpm-lock.yaml"]
+install_command = ["true"]
+mount_paths = ["../outside"]
+[targets.app]
+command = ["true"]
+"#;
+        assert!(matches!(
+            TargetGraph::from_toml_str(bad_mount),
+            Err(ForgeError::InvalidPath { .. })
+        ));
+
+        Ok(())
+    }
 }
