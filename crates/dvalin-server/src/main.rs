@@ -1,28 +1,34 @@
 //! Authoritative daemon entrypoint for Dvalin (`dvalind`).
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
-use dvalin_core::{ActorId, CanonicalPath, CapabilityScope, Permission, RepoId};
+use dvalin_core::{ActorId, CanonicalPath, CapabilityScope, MetadataStore, Permission, RepoId};
 use dvalin_proto::v1::Ed25519PublicKey;
 use dvalin_server::{
-    AuthVerifier, Ed25519Keypair, GcPolicyConfig, ServerState, current_epoch_ms,
-    encode_bearer_token, generate_keypair, generate_self_signed_tls, load_rustls_server_config,
-    mint_scoped_token, run_online_gc, serve_listener,
+    AuthVerifier, Ed25519Keypair, GcPolicyConfig, ServerState, checked_epoch_ms,
+    encode_bearer_token, generate_keypair, generate_self_signed_tls,
+    load_rustls_server_config_with_client_ca, mint_scoped_token, record_audit_event, run_online_gc,
+    serve_listener,
 };
 use dvalin_store::{
     SqliteMetadataStore, SqliteStoreConfig, backup_sqlite_path, restore_sqlite_backup,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+
+static ATOMIC_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -54,9 +60,15 @@ enum Commands {
         /// Path to PEM-encoded TLS private key.
         #[arg(long)]
         tls_key: Option<PathBuf>,
-        /// Disable TLS and listen over plain HTTP/2 + HTTP/1.1 (loopback/dev only).
+        /// Optional PEM-encoded CA certificate bundle for mTLS client verification.
+        #[arg(long)]
+        tls_client_ca: Option<PathBuf>,
+        /// Disable TLS and listen over plain HTTP/2 + HTTP/1.1 (loopback only).
         #[arg(long)]
         insecure_http: bool,
+        /// Require Ed25519 proof-of-possession headers on all authenticated requests.
+        #[arg(long)]
+        require_pop: bool,
         /// Trusted issuer Ed25519 public key (64-char hex or path to keypair JSON).
         #[arg(long = "issuer-key")]
         issuer_keys: Vec<String>,
@@ -93,6 +105,24 @@ enum Commands {
         /// Token validity duration in seconds.
         #[arg(long, default_value_t = 3600)]
         ttl_secs: u64,
+        /// Optional state directory containing `meta.db` to record an audit log entry.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Revoke an existing capability token by `token_id` in `data-dir/meta.db`.
+    RevokeToken {
+        /// State directory containing `meta.db`.
+        #[arg(long, default_value = ".dvalind")]
+        data_dir: PathBuf,
+        /// Unique capability token identifier (`token_id`) to revoke.
+        #[arg(long)]
+        token_id: String,
+        /// Optional human-readable revocation reason.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
     },
     /// Generate a self-signed TLS certificate and private key in PEM format.
     TlsInit {
@@ -162,7 +192,9 @@ struct ServeConfigFile {
     data_dir: Option<PathBuf>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
     insecure_http: Option<bool>,
+    require_pop: Option<bool>,
     issuer_keys: Option<Vec<String>>,
 }
 
@@ -226,16 +258,78 @@ fn parse_permission(raw: &str) -> Result<Permission> {
     }
 }
 
-async fn run_serve(
-    config_path: Option<PathBuf>,
+fn cli_actor() -> Result<ActorId> {
+    Ok(ActorId::parse("cli:dvalind")?)
+}
+
+fn write_atomic_file(path: &Path, data: &[u8], secret_permissions: bool) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory `{}`", parent.display()))?;
+    }
+
+    let seq = ATOMIC_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("dvalind");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+
+        #[cfg(unix)]
+        if secret_permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to stage temp file `{}`", tmp_path.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("failed to write temp file `{}`", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temp file `{}`", tmp_path.display()))?;
+
+        #[cfg(unix)]
+        if secret_permissions {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to chmod 0600 `{}`", tmp_path.display()))?;
+        }
+
+        #[cfg(not(unix))]
+        let _ = secret_permissions;
+
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to persist file `{}`", path.display()))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+struct ServeArgs {
+    config: Option<PathBuf>,
     listen: Option<SocketAddr>,
     data_dir: Option<PathBuf>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
     insecure_http: bool,
+    require_pop: bool,
     issuer_keys: Vec<String>,
-) -> Result<()> {
-    let file_cfg = match config_path {
+}
+
+async fn run_serve(args: ServeArgs) -> Result<()> {
+    let file_cfg = match args.config {
         Some(path) => {
             let text = fs::read_to_string(&path)
                 .with_context(|| format!("failed to read config `{}`", path.display()))?;
@@ -245,15 +339,33 @@ async fn run_serve(
         None => ServeConfigFile::default(),
     };
 
-    let listen_addr = listen
+    let listen_addr = args
+        .listen
         .or(file_cfg.listen)
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8443)));
-    let data_root = data_dir
+    let data_root = args
+        .data_dir
         .or(file_cfg.data_dir)
         .unwrap_or_else(|| PathBuf::from(".dvalind"));
-    let plain_http = insecure_http || file_cfg.insecure_http.unwrap_or(false);
-    let cert_path = tls_cert.or(file_cfg.tls_cert);
-    let key_path = tls_key.or(file_cfg.tls_key);
+    let plain_http = args.insecure_http || file_cfg.insecure_http.unwrap_or(false);
+    let require_pop = args.require_pop || file_cfg.require_pop.unwrap_or(false);
+    let cert_path = args.tls_cert.or(file_cfg.tls_cert);
+    let key_path = args.tls_key.or(file_cfg.tls_key);
+    let client_ca_path = args.tls_client_ca.or(file_cfg.tls_client_ca);
+
+    if cert_path.is_some() ^ key_path.is_some() {
+        bail!("--tls-cert and --tls-key must either both be provided or both omitted");
+    }
+    if plain_http && !listen_addr.ip().is_loopback() {
+        bail!(
+            "refusing --insecure-http on non-loopback address `{listen_addr}`; bind loopback or enable TLS"
+        );
+    }
+    if plain_http && (cert_path.is_some() || key_path.is_some() || client_ca_path.is_some()) {
+        bail!(
+            "TLS flags (--tls-cert, --tls-key, --tls-client-ca) cannot be combined with --insecure-http"
+        );
+    }
 
     let cas = Arc::new(LocalNvmeCas::new(LocalCasConfig::new(
         data_root.join("cas"),
@@ -262,12 +374,12 @@ async fn run_serve(
         SqliteMetadataStore::open(SqliteStoreConfig::new(data_root.join("meta.db"))).await?,
     );
 
-    let mut auth = AuthVerifier::new();
+    let mut auth = AuthVerifier::new().with_require_pop(require_pop);
     let all_issuer_specs = file_cfg
         .issuer_keys
         .unwrap_or_default()
         .into_iter()
-        .chain(issuer_keys);
+        .chain(args.issuer_keys);
     for spec in all_issuer_specs {
         let key = parse_public_key_spec(&spec)?;
         auth.add_issuer(key);
@@ -275,25 +387,41 @@ async fn run_serve(
 
     let tls_cfg = if plain_http {
         None
-    } else if let (Some(cert), Some(key)) = (cert_path, key_path) {
-        let cert_pem = fs::read(&cert)
-            .with_context(|| format!("failed to read TLS cert `{}`", cert.display()))?;
-        let key_pem = fs::read(&key)
-            .with_context(|| format!("failed to read TLS key `{}`", key.display()))?;
-        Some(load_rustls_server_config(&cert_pem, &key_pem)?)
     } else {
-        let bundle = generate_self_signed_tls(&["localhost".to_owned(), "127.0.0.1".to_owned()])?;
-        Some(load_rustls_server_config(
-            bundle.cert_pem.as_bytes(),
-            bundle.key_pem.as_bytes(),
-        )?)
+        let client_ca_pem =
+            match client_ca_path {
+                Some(ref path) => Some(fs::read(path).with_context(|| {
+                    format!("failed to read TLS client CA `{}`", path.display())
+                })?),
+                None => None,
+            };
+        if let (Some(cert), Some(key)) = (cert_path, key_path) {
+            let cert_pem = fs::read(&cert)
+                .with_context(|| format!("failed to read TLS cert `{}`", cert.display()))?;
+            let key_pem = fs::read(&key)
+                .with_context(|| format!("failed to read TLS key `{}`", key.display()))?;
+            Some(load_rustls_server_config_with_client_ca(
+                &cert_pem,
+                &key_pem,
+                client_ca_pem.as_deref(),
+            )?)
+        } else {
+            let bundle =
+                generate_self_signed_tls(&["localhost".to_owned(), "127.0.0.1".to_owned()])?;
+            Some(load_rustls_server_config_with_client_ca(
+                bundle.cert_pem.as_bytes(),
+                bundle.key_pem.as_bytes(),
+                client_ca_pem.as_deref(),
+            )?)
+        }
     };
 
     let listener = TcpListener::bind(listen_addr).await?;
     let bound = listener.local_addr()?;
-    tracing::info!(%bound, tls = tls_cfg.is_some(), "dvalind listening");
+    tracing::info!(%bound, tls = tls_cfg.is_some(), require_pop, "dvalind listening");
 
-    let state = ServerState::new(cas, store, Arc::new(auth));
+    let state = ServerState::new(cas, Arc::clone(&store) as _, Arc::new(auth))
+        .with_sqlite_forge_queue(store);
     serve_listener(listener, tls_cfg, state, async {
         let _ = tokio::signal::ctrl_c().await;
     })
@@ -309,60 +437,87 @@ fn run_keygen(out: Option<PathBuf>) -> Result<()> {
     };
     let json = serde_json::to_string_pretty(&record)?;
     if let Some(path) = out {
-        fs::write(&path, format!("{json}\n"))
-            .with_context(|| format!("failed to write keypair `{}`", path.display()))?;
+        write_atomic_file(&path, format!("{json}\n").as_bytes(), true)?;
     }
     println!("{json}");
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_mint_token(
-    issuer_secret: &str,
-    issuer: &str,
-    subject: &str,
-    subject_public_key: Option<&str>,
-    repo: &str,
-    permissions: &[String],
-    prefixes: &[String],
+struct MintTokenArgs<'a> {
+    issuer_secret: &'a str,
+    issuer: &'a str,
+    subject: &'a str,
+    subject_public_key: Option<&'a str>,
+    repo: &'a str,
+    permissions: &'a [String],
+    prefixes: &'a [String],
     ttl_secs: u64,
-) -> Result<()> {
-    let issuer_kp = parse_secret_key_spec(issuer_secret)?;
-    let issuer_id = ActorId::parse(issuer)?;
-    let subject_id = ActorId::parse(subject)?;
-    let subject_pk = match subject_public_key {
+    data_dir: Option<&'a Path>,
+}
+
+async fn run_mint_token(args: MintTokenArgs<'_>) -> Result<()> {
+    let issuer_kp = parse_secret_key_spec(args.issuer_secret)?;
+    let issuer_id = ActorId::parse(args.issuer)?;
+    let subject_id = ActorId::parse(args.subject)?;
+    let subject_pk = match args.subject_public_key {
         Some(hex) => Ed25519PublicKey::from_hex(hex.trim())
             .map_err(|err| anyhow::anyhow!("invalid subject public key: {err}"))?,
         None => Ed25519PublicKey::from_bytes([0u8; 32]),
     };
-    let repo_id = RepoId::parse(repo)?;
-    let perms: BTreeSet<Permission> = permissions
+    let repo_id = RepoId::parse(args.repo)?;
+    let perms: BTreeSet<Permission> = args
+        .permissions
         .iter()
         .map(|p| parse_permission(p))
         .collect::<Result<_>>()?;
     if perms.is_empty() {
         bail!("at least one permission must be specified via --permissions");
     }
-    let path_prefixes: Vec<CanonicalPath> = prefixes
+    let path_prefixes: Vec<CanonicalPath> = args
+        .prefixes
         .iter()
         .filter(|s| !s.trim().is_empty())
         .map(|p| CanonicalPath::parse(p.trim()))
         .collect::<std::result::Result<_, _>>()?;
 
-    let now_ms = current_epoch_ms();
-    let ttl_ms = i64::try_from(ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let now_ms = checked_epoch_ms()?;
+    let ttl_ms = i64::try_from(args.ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
     let expires_at_ms = now_ms.saturating_add(ttl_ms);
 
     let token = mint_scoped_token(
         &issuer_kp,
         issuer_id,
-        subject_id,
+        subject_id.clone(),
         subject_pk,
-        CapabilityScope::new(repo_id, path_prefixes, perms),
+        CapabilityScope::new(repo_id.clone(), path_prefixes, perms.clone()),
         now_ms,
         expires_at_ms,
     )?;
     let bearer = encode_bearer_token(&token)?;
+
+    let target_db = if let Some(dir) = args.data_dir {
+        Some(dir.join("meta.db"))
+    } else {
+        let default_db = Path::new(".dvalind").join("meta.db");
+        default_db.is_file().then_some(default_db)
+    };
+    if let Some(db_path) = target_db {
+        let store = SqliteMetadataStore::open(SqliteStoreConfig::new(&db_path)).await?;
+        let actor = cli_actor()?;
+        record_audit_event(
+            &store,
+            Some(&repo_id),
+            &actor,
+            "cli.mint_token",
+            json!({
+                "token_id": token.payload.token_id,
+                "subject": subject_id,
+                "permissions": perms,
+                "expires_at_ms": expires_at_ms,
+            }),
+        )
+        .await?;
+    }
 
     let out = serde_json::json!({
         "token": token,
@@ -372,12 +527,52 @@ fn run_mint_token(
     Ok(())
 }
 
+async fn run_revoke_token(
+    data_dir: &Path,
+    token_id: &str,
+    reason: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let trimmed = token_id.trim();
+    if trimmed.is_empty() {
+        bail!("--token-id must not be empty");
+    }
+    let db_path = data_dir.join("meta.db");
+    let store = SqliteMetadataStore::open(SqliteStoreConfig::new(&db_path)).await?;
+    let revoked_at_ms = checked_epoch_ms()?;
+    store.revoke_token(trimmed, revoked_at_ms, reason).await?;
+    let actor = cli_actor()?;
+    record_audit_event(
+        &store,
+        None,
+        &actor,
+        "cli.revoke_token",
+        json!({
+            "token_id": trimmed,
+            "reason": reason,
+        }),
+    )
+    .await?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "token_id": trimmed,
+                "revoked_at_ms": revoked_at_ms,
+                "reason": reason,
+            }))?
+        );
+    } else {
+        println!("revoked token `{trimmed}` at {revoked_at_ms}");
+    }
+    Ok(())
+}
+
 fn run_tls_init(hosts: &[String], cert_out: &Path, key_out: &Path) -> Result<()> {
     let bundle = generate_self_signed_tls(hosts)?;
-    fs::write(cert_out, &bundle.cert_pem)
-        .with_context(|| format!("failed to write cert `{}`", cert_out.display()))?;
-    fs::write(key_out, &bundle.key_pem)
-        .with_context(|| format!("failed to write key `{}`", key_out.display()))?;
+    write_atomic_file(cert_out, bundle.cert_pem.as_bytes(), false)?;
+    write_atomic_file(key_out, bundle.key_pem.as_bytes(), true)?;
     let out = serde_json::json!({
         "cert": cert_out,
         "key": key_out,
@@ -392,6 +587,20 @@ async fn run_backup(data_dir: &Path, out: &Path, json_out: bool) -> Result<()> {
     let report = backup_sqlite_path(&db_path, out)
         .await
         .with_context(|| format!("hot backup failed for `{}`", db_path.display()))?;
+    let store = SqliteMetadataStore::open(SqliteStoreConfig::new(&db_path)).await?;
+    let actor = cli_actor()?;
+    record_audit_event(
+        &store,
+        None,
+        &actor,
+        "cli.backup",
+        json!({
+            "backup_path": report.backup_path,
+            "bytes": report.bytes,
+            "schema_version": report.schema_version,
+        }),
+    )
+    .await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -411,6 +620,20 @@ async fn run_restore(backup: &Path, data_dir: &Path, json_out: bool) -> Result<(
     let report = restore_sqlite_backup(backup, &db_path)
         .await
         .with_context(|| format!("restore failed from `{}`", backup.display()))?;
+    let store = SqliteMetadataStore::open(SqliteStoreConfig::new(&db_path)).await?;
+    let actor = cli_actor()?;
+    record_audit_event(
+        &store,
+        None,
+        &actor,
+        "cli.restore",
+        json!({
+            "backup_path": report.backup_path,
+            "target_path": report.target_path,
+            "schema_version": report.schema_version,
+        }),
+    )
+    .await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -448,6 +671,23 @@ async fn run_gc(
     );
 
     let report = run_online_gc(&cas, &store, &repos, &policy).await?;
+    let actor = cli_actor()?;
+    record_audit_event(
+        &store,
+        None,
+        &actor,
+        "cli.gc",
+        json!({
+            "dry_run": report.dry_run,
+            "repos": raw_repos,
+            "reachable_objects": report.reachable_objects,
+            "scanned_objects": report.scanned_objects,
+            "deleted_objects": report.deleted_objects,
+            "reclaimed_bytes": report.reclaimed_bytes,
+            "skipped_recent_objects": report.skipped_recent_objects,
+        }),
+    )
+    .await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -476,18 +716,22 @@ async fn main() -> Result<()> {
             data_dir,
             tls_cert,
             tls_key,
+            tls_client_ca,
             insecure_http,
+            require_pop,
             issuer_keys,
         }) => {
-            run_serve(
+            run_serve(ServeArgs {
                 config,
                 listen,
                 data_dir,
                 tls_cert,
                 tls_key,
+                tls_client_ca,
                 insecure_http,
+                require_pop,
                 issuer_keys,
-            )
+            })
             .await
         }
         Some(Commands::Keygen { out }) => run_keygen(out),
@@ -500,16 +744,27 @@ async fn main() -> Result<()> {
             permissions,
             prefixes,
             ttl_secs,
-        }) => run_mint_token(
-            &issuer_secret,
-            &issuer,
-            &subject,
-            subject_public_key.as_deref(),
-            &repo,
-            &permissions,
-            &prefixes,
-            ttl_secs,
-        ),
+            data_dir,
+        }) => {
+            run_mint_token(MintTokenArgs {
+                issuer_secret: &issuer_secret,
+                issuer: &issuer,
+                subject: &subject,
+                subject_public_key: subject_public_key.as_deref(),
+                repo: &repo,
+                permissions: &permissions,
+                prefixes: &prefixes,
+                ttl_secs,
+                data_dir: data_dir.as_deref(),
+            })
+            .await
+        }
+        Some(Commands::RevokeToken {
+            data_dir,
+            token_id,
+            reason,
+            json,
+        }) => run_revoke_token(&data_dir, &token_id, reason.as_deref(), json).await,
         Some(Commands::TlsInit {
             hosts,
             cert_out,

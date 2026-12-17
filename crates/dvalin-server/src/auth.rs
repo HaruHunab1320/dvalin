@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dvalin_core::{ActorId, CanonicalPath, CapabilityScope, Permission, RepoId};
 use dvalin_proto::PROTOCOL_VERSION;
 use dvalin_proto::v1::{
-    CapabilityTokenPayload, Ed25519PublicKey, Ed25519Signature, SignedCapabilityToken,
+    CapabilityTokenPayload, Ed25519PublicKey, Ed25519Signature, MAX_POP_CLOCK_SKEW_MS,
+    SignedCapabilityToken, canonical_pop_signing_bytes,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngExt;
@@ -113,14 +114,30 @@ pub fn generate_keypair() -> Ed25519Keypair {
     Ed25519Keypair::generate()
 }
 
+/// Default clock skew tolerance in milliseconds for token `issued_at_ms` and `not_before_ms`.
+pub const DEFAULT_TOKEN_CLOCK_SKEW_MS: i64 = 5_000;
+
 /// Returns the current wall-clock time in milliseconds since Unix epoch.
+///
+/// Prefer [`checked_epoch_ms`] on security-critical and state-mutating code paths so a system
+/// clock set before `UNIX_EPOCH` fails closed instead of silently returning `0`.
 #[must_use]
 pub fn current_epoch_ms() -> i64 {
-    SystemTime::now()
+    checked_epoch_ms().unwrap_or(0)
+}
+
+/// Returns the current wall-clock time in milliseconds since Unix epoch, failing closed if the
+/// system clock precedes `UNIX_EPOCH` or overflows `i64`.
+///
+/// # Errors
+///
+/// Returns [`ServerError::Internal`] if the system clock precedes `UNIX_EPOCH` or overflows `i64`.
+pub fn checked_epoch_ms() -> Result<i64, ServerError> {
+    let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-        })
+        .map_err(|err| ServerError::Internal(format!("system clock precedes Unix epoch: {err}")))?;
+    i64::try_from(duration.as_millis())
+        .map_err(|_| ServerError::Internal("system clock exceeds i64 milliseconds".to_owned()))
 }
 
 /// Signs a [`CapabilityTokenPayload`] using `issuer_key`, returning a [`SignedCapabilityToken`].
@@ -254,18 +271,55 @@ pub(crate) fn extract_bearer_from_header(
     decode_bearer_token(rest)
 }
 
-/// Verifies `Ed25519` capability token signatures, expiration, and repository/path scopes.
-#[derive(Clone, Debug, Default)]
+/// Verifies `Ed25519` capability token signatures, validity windows, proof-of-possession, and
+/// repository/path scopes.
+#[derive(Clone, Debug)]
 pub struct AuthVerifier {
     trusted_issuers: BTreeSet<Ed25519PublicKey>,
     bound_issuers: BTreeMap<ActorId, BTreeSet<Ed25519PublicKey>>,
+    clock_skew_ms: i64,
+    require_pop: bool,
+}
+
+impl Default for AuthVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AuthVerifier {
-    /// Creates an empty [`AuthVerifier`] with no trusted issuers.
+    /// Creates an empty [`AuthVerifier`] with no trusted issuers, default clock skew tolerance,
+    /// and optional proof-of-possession verification (`require_pop = false`).
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            trusted_issuers: BTreeSet::new(),
+            bound_issuers: BTreeMap::new(),
+            clock_skew_ms: DEFAULT_TOKEN_CLOCK_SKEW_MS,
+            require_pop: false,
+        }
+    }
+
+    /// Configures whether HTTP requests must carry valid `Ed25519` proof-of-possession headers
+    /// signed by a non-zero `subject_public_key`.
+    #[must_use]
+    pub const fn with_require_pop(mut self, require_pop: bool) -> Self {
+        self.require_pop = require_pop;
+        self
+    }
+
+    /// Returns `true` if proof-of-possession headers are mandatory for authenticated requests.
+    #[must_use]
+    pub const fn require_pop(&self) -> bool {
+        self.require_pop
+    }
+
+    /// Overrides the clock skew tolerance in milliseconds used for `issued_at_ms` and
+    /// `not_before_ms` validation.
+    #[must_use]
+    pub const fn with_clock_skew_ms(mut self, skew_ms: i64) -> Self {
+        self.clock_skew_ms = if skew_ms < 0 { 0 } else { skew_ms };
+        self
     }
 
     /// Registers a trusted issuer [`Ed25519PublicKey`] accepted for any issuer identity.
@@ -299,13 +353,15 @@ impl AuthVerifier {
                 .sum::<usize>()
     }
 
-    /// Verifies token version, timestamps (`now_ms <= expires_at_ms`), and `Ed25519` signature.
+    /// Verifies token version, validity window (`issued_at_ms`, `not_before_ms`, `expires_at_ms`),
+    /// and `Ed25519` signature.
     ///
     /// # Errors
     ///
     /// Returns [`ServerError::Unauthenticated`] if the token version is unsupported, the token is
-    /// expired or malformed, no matching trusted issuer key exists, or the signature fails strict
-    /// `Ed25519` verification.
+    /// expired, not yet valid, issued in the future, malformed, missing a non-zero
+    /// `subject_public_key` when `require_pop` is enabled, has no matching trusted issuer key, or
+    /// fails strict `Ed25519` verification.
     pub fn verify_token_at(
         &self,
         token: &SignedCapabilityToken,
@@ -327,9 +383,32 @@ impl AuthVerifier {
                 "capability token has invalid validity window".to_owned(),
             ));
         }
+        if token.payload.issued_at_ms > now_ms.saturating_add(self.clock_skew_ms) {
+            return Err(ServerError::Unauthenticated(
+                "capability token issued_at_ms is in the future".to_owned(),
+            ));
+        }
+        if let Some(nbf) = token.payload.not_before_ms {
+            if nbf > token.payload.expires_at_ms {
+                return Err(ServerError::Unauthenticated(
+                    "capability token has invalid nbf/expires validity window".to_owned(),
+                ));
+            }
+            if now_ms.saturating_add(self.clock_skew_ms) < nbf {
+                return Err(ServerError::Unauthenticated(
+                    "capability token is not yet valid (nbf)".to_owned(),
+                ));
+            }
+        }
         if now_ms > token.payload.expires_at_ms {
             return Err(ServerError::Unauthenticated(
                 "capability token expired".to_owned(),
+            ));
+        }
+        if self.require_pop && token.payload.subject_public_key.as_bytes() == &[0u8; 32] {
+            return Err(ServerError::Unauthenticated(
+                "capability token uses placeholder zero subject_public_key while PoP is required"
+                    .to_owned(),
             ));
         }
 
@@ -368,13 +447,114 @@ impl AuthVerifier {
         ))
     }
 
-    /// Verifies `token` against the current system clock (`current_epoch_ms()`).
+    /// Verifies `Ed25519` proof-of-possession headers for `token` at `now_ms`.
+    ///
+    /// Always verifies proof-of-possession whenever either `x-dvalin-pop-timestamp` or
+    /// `x-dvalin-pop-signature` is present (rejecting partial, malformed, stale, or invalid
+    /// proofs). When both headers are absent, accepts only if `require_pop` is `false`.
     ///
     /// # Errors
     ///
-    /// Propagates [`ServerError::Unauthenticated`] from [`AuthVerifier::verify_token_at`].
+    /// Returns [`ServerError::Unauthenticated`] on missing (when required), partial, malformed,
+    /// out-of-skew, or cryptographically invalid proof-of-possession headers.
+    pub fn verify_pop_at(
+        &self,
+        token: &SignedCapabilityToken,
+        method: &str,
+        path: &str,
+        timestamp_header: Option<&str>,
+        signature_header: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), ServerError> {
+        let (ts_raw, sig_raw) = match (timestamp_header, signature_header) {
+            (None, None) => {
+                if self.require_pop {
+                    return Err(ServerError::Unauthenticated(
+                        "missing required proof-of-possession headers".to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ServerError::Unauthenticated(
+                    "incomplete proof-of-possession headers: both timestamp and signature are required"
+                        .to_owned(),
+                ));
+            }
+            (Some(ts), Some(sig)) => (ts, sig),
+        };
+
+        if token.payload.subject_public_key.as_bytes() == &[0u8; 32] {
+            return Err(ServerError::Unauthenticated(
+                "capability token uses placeholder zero subject_public_key".to_owned(),
+            ));
+        }
+
+        let ts: i64 = ts_raw.trim().parse().map_err(|_| {
+            ServerError::Unauthenticated("invalid proof-of-possession timestamp header".to_owned())
+        })?;
+        let max_skew = u64::try_from(MAX_POP_CLOCK_SKEW_MS).unwrap_or(60_000);
+        if now_ms.abs_diff(ts) > max_skew {
+            return Err(ServerError::Unauthenticated(
+                "proof-of-possession timestamp outside allowed clock skew".to_owned(),
+            ));
+        }
+
+        let pop_sig = Ed25519Signature::from_hex(sig_raw.trim()).map_err(|err| {
+            ServerError::Unauthenticated(format!(
+                "invalid proof-of-possession signature header: {err}"
+            ))
+        })?;
+        let verifying_key = VerifyingKey::from_bytes(token.payload.subject_public_key.as_bytes())
+            .map_err(|err| {
+            ServerError::Unauthenticated(format!("invalid subject_public_key in token: {err}"))
+        })?;
+
+        let signing_bytes = canonical_pop_signing_bytes(method, path, &token.payload.token_id, ts);
+        let signature = Signature::from_bytes(pop_sig.as_bytes());
+        verifying_key
+            .verify_strict(&signing_bytes, &signature)
+            .map_err(|_| {
+                ServerError::Unauthenticated(
+                    "proof-of-possession signature verification failed".to_owned(),
+                )
+            })?;
+
+        Ok(())
+    }
+
+    /// Verifies `Ed25519` proof-of-possession headers for `token` using [`checked_epoch_ms`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Unauthenticated`] on invalid proof-of-possession or
+    /// [`ServerError::Internal`] if the system clock precedes `UNIX_EPOCH`.
+    pub fn verify_pop(
+        &self,
+        token: &SignedCapabilityToken,
+        method: &str,
+        path: &str,
+        timestamp_header: Option<&str>,
+        signature_header: Option<&str>,
+    ) -> Result<(), ServerError> {
+        self.verify_pop_at(
+            token,
+            method,
+            path,
+            timestamp_header,
+            signature_header,
+            checked_epoch_ms()?,
+        )
+    }
+
+    /// Verifies `token` against the current system clock ([`checked_epoch_ms`]).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ServerError::Unauthenticated`] from [`AuthVerifier::verify_token_at`] or
+    /// [`ServerError::Internal`] if the system clock precedes `UNIX_EPOCH`.
     pub fn verify_token(&self, token: &SignedCapabilityToken) -> Result<(), ServerError> {
-        self.verify_token_at(token, current_epoch_ms())
+        self.verify_token_at(token, checked_epoch_ms()?)
     }
 
     /// Verifies token authenticity at `now_ms` and enforces [`CapabilityScope::allows`].
@@ -403,11 +583,13 @@ impl AuthVerifier {
         Ok(())
     }
 
-    /// Verifies token authenticity against the current clock and enforces [`CapabilityScope::allows`].
+    /// Verifies token authenticity against [`checked_epoch_ms`] and enforces
+    /// [`CapabilityScope::allows`].
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError::Unauthenticated`] or [`ServerError::PermissionDenied`].
+    /// Returns [`ServerError::Unauthenticated`], [`ServerError::PermissionDenied`], or
+    /// [`ServerError::Internal`] on clock error.
     pub fn authorize(
         &self,
         token: &SignedCapabilityToken,
@@ -415,7 +597,7 @@ impl AuthVerifier {
         permission: Permission,
         path: Option<&CanonicalPath>,
     ) -> Result<(), ServerError> {
-        self.authorize_at(token, repo, permission, path, current_epoch_ms())
+        self.authorize_at(token, repo, permission, path, checked_epoch_ms()?)
     }
 }
 
@@ -497,6 +679,193 @@ mod tests {
             Err(ServerError::Unauthenticated(_))
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn future_issued_and_not_before_windows_are_enforced() -> Result<(), BoxError> {
+        let issuer_kp = generate_keypair();
+        let subject_kp = generate_keypair();
+        let repo = RepoId::parse("dvalin")?;
+        let verifier = AuthVerifier::new()
+            .with_issuer(issuer_kp.public_key())
+            .with_clock_skew_ms(1_000);
+
+        let future_tok = mint_scoped_token(
+            &issuer_kp,
+            ActorId::parse("authority:local")?,
+            ActorId::parse("agent:future")?,
+            subject_kp.public_key(),
+            CapabilityScope::new(repo.clone(), Vec::new(), BTreeSet::from([Permission::Read])),
+            10_000,
+            20_000,
+        )?;
+        assert!(matches!(
+            verifier.verify_token_at(&future_tok, 5_000),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        verifier.verify_token_at(&future_tok, 9_500)?;
+
+        let nbf_payload = CapabilityTokenPayload {
+            token_id: "tok_nbf_1".to_owned(),
+            issuer: ActorId::parse("authority:local")?,
+            subject: ActorId::parse("agent:nbf")?,
+            subject_public_key: subject_kp.public_key(),
+            scope: CapabilityScope::new(repo, Vec::new(), BTreeSet::from([Permission::Read])),
+            issued_at_ms: 1_000,
+            not_before_ms: Some(10_000),
+            expires_at_ms: 20_000,
+        };
+        let nbf_tok = mint_capability_token(&issuer_kp, nbf_payload)?;
+        assert!(matches!(
+            verifier.verify_token_at(&nbf_tok, 5_000),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        verifier.verify_token_at(&nbf_tok, 9_500)?;
+        verifier.verify_token_at(&nbf_tok, 10_000)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pop_verification_enforces_signatures_skew_and_partial_headers() -> Result<(), BoxError> {
+        let issuer_kp = generate_keypair();
+        let subject_kp = generate_keypair();
+        let wrong_kp = generate_keypair();
+        let repo = RepoId::parse("dvalin")?;
+
+        let tok = mint_scoped_token(
+            &issuer_kp,
+            ActorId::parse("authority:local")?,
+            ActorId::parse("agent:pop")?,
+            subject_kp.public_key(),
+            CapabilityScope::new(repo, Vec::new(), BTreeSet::from([Permission::Read])),
+            1_000,
+            200_000,
+        )?;
+
+        let optional_verifier = AuthVerifier::new().with_issuer(issuer_kp.public_key());
+        optional_verifier.verify_pop_at(&tok, "GET", "/v1/refs/dvalin", None, None, 100_000)?;
+
+        assert!(matches!(
+            optional_verifier.verify_pop_at(
+                &tok,
+                "GET",
+                "/v1/refs/dvalin",
+                Some("100000"),
+                None,
+                100_000
+            ),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        assert!(matches!(
+            optional_verifier.verify_pop_at(
+                &tok,
+                "GET",
+                "/v1/refs/dvalin",
+                None,
+                Some("00"),
+                100_000
+            ),
+            Err(ServerError::Unauthenticated(_))
+        ));
+
+        let ts = 100_000_i64;
+        let msg = canonical_pop_signing_bytes("POST", "/v1/vcs/commit", &tok.payload.token_id, ts);
+        let sig_hex = subject_kp.sign(&msg).to_hex();
+        let wrong_sig_hex = wrong_kp.sign(&msg).to_hex();
+
+        optional_verifier.verify_pop_at(
+            &tok,
+            "POST",
+            "/v1/vcs/commit",
+            Some("100000"),
+            Some(&sig_hex),
+            100_500,
+        )?;
+        assert!(matches!(
+            optional_verifier.verify_pop_at(
+                &tok,
+                "GET",
+                "/v1/vcs/commit",
+                Some("100000"),
+                Some(&sig_hex),
+                100_500
+            ),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        assert!(matches!(
+            optional_verifier.verify_pop_at(
+                &tok,
+                "POST",
+                "/v1/vcs/commit",
+                Some("100000"),
+                Some(&wrong_sig_hex),
+                100_500
+            ),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        assert!(matches!(
+            optional_verifier.verify_pop_at(
+                &tok,
+                "POST",
+                "/v1/vcs/commit",
+                Some("100000"),
+                Some(&sig_hex),
+                100_000 + MAX_POP_CLOCK_SKEW_MS + 1
+            ),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn pop_verification_enforces_require_pop_and_zero_subject_key() -> Result<(), BoxError> {
+        let issuer_kp = generate_keypair();
+        let subject_kp = generate_keypair();
+        let repo = RepoId::parse("dvalin")?;
+
+        let tok = mint_scoped_token(
+            &issuer_kp,
+            ActorId::parse("authority:local")?,
+            ActorId::parse("agent:pop")?,
+            subject_kp.public_key(),
+            CapabilityScope::new(repo.clone(), Vec::new(), BTreeSet::from([Permission::Read])),
+            1_000,
+            200_000,
+        )?;
+        let ts = 100_000_i64;
+        let msg = canonical_pop_signing_bytes("POST", "/v1/vcs/commit", &tok.payload.token_id, ts);
+        let sig_hex = subject_kp.sign(&msg).to_hex();
+
+        let strict_verifier = AuthVerifier::new()
+            .with_issuer(issuer_kp.public_key())
+            .with_require_pop(true);
+        assert!(matches!(
+            strict_verifier.verify_pop_at(&tok, "POST", "/v1/vcs/commit", None, None, 100_000),
+            Err(ServerError::Unauthenticated(_))
+        ));
+        strict_verifier.verify_pop_at(
+            &tok,
+            "POST",
+            "/v1/vcs/commit",
+            Some("100000"),
+            Some(&sig_hex),
+            100_000,
+        )?;
+
+        let zero_pk_tok = mint_scoped_token(
+            &issuer_kp,
+            ActorId::parse("authority:local")?,
+            ActorId::parse("agent:placeholder")?,
+            Ed25519PublicKey::from_bytes([0u8; 32]),
+            CapabilityScope::new(repo, Vec::new(), BTreeSet::from([Permission::Read])),
+            1_000,
+            200_000,
+        )?;
+        assert!(matches!(
+            strict_verifier.verify_token_at(&zero_pk_tok, 10_000),
+            Err(ServerError::Unauthenticated(_))
+        ));
         Ok(())
     }
 }

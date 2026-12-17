@@ -4,7 +4,8 @@ use std::fmt;
 use std::sync::{Arc, Once};
 
 use rcgen::generate_simple_self_signed;
-use rustls::ServerConfig;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -77,6 +78,24 @@ pub fn load_rustls_server_config(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, ServerError> {
+    load_rustls_server_config_with_client_ca(cert_pem, key_pem, None)
+}
+
+/// Loads `PEM`-encoded certificate chain, private key, and optional `mTLS` client CA trust bundle
+/// into a `rustls::ServerConfig` with `ring` cryptography and `ALPN` `["h2", "http/1.1"]`.
+///
+/// When `client_ca_pem` is `Some`, clients must present a certificate signed by one of the trusted
+/// CA certificates in `client_ca_pem`.
+///
+/// # Errors
+///
+/// Returns [`ServerError::Tls`] if `cert_pem` or `client_ca_pem` contains zero valid certificates,
+/// `key_pem` cannot be parsed by [`PemObject`], or `rustls` rejects the configuration.
+pub fn load_rustls_server_config_with_client_ca(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: Option<&[u8]>,
+) -> Result<Arc<ServerConfig>, ServerError> {
     ensure_rustls_provider();
 
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
@@ -94,10 +113,37 @@ pub fn load_rustls_server_config(
 
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|err| ServerError::Tls(format!("invalid TLS protocol versions: {err}")))?
-        .with_no_client_auth()
+        .map_err(|err| ServerError::Tls(format!("invalid TLS protocol versions: {err}")))?;
+
+    let builder_with_auth = if let Some(ca_pem) = client_ca_pem {
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ServerError::Tls(format!("invalid client CA certificate PEM: {err}")))?;
+        if ca_certs.is_empty() {
+            return Err(ServerError::Tls(
+                "client CA PEM contains zero X.509 certificates".to_owned(),
+            ));
+        }
+        let mut root_store = RootCertStore::empty();
+        for ca_cert in ca_certs {
+            root_store.add(ca_cert).map_err(|err| {
+                ServerError::Tls(format!("failed to add client CA certificate: {err}"))
+            })?;
+        }
+        let client_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider)
+                .build()
+                .map_err(|err| {
+                    ServerError::Tls(format!("failed to configure mTLS client verifier: {err}"))
+                })?;
+        builder.with_client_cert_verifier(client_verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    let mut config = builder_with_auth
         .with_single_cert(certs, key)
         .map_err(|err| ServerError::Tls(format!("failed to configure TLS certificate: {err}")))?;
 
@@ -122,14 +168,34 @@ mod tests {
             cfg.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+
+        let mtls_cfg = load_rustls_server_config_with_client_ca(
+            bundle.cert_pem.as_bytes(),
+            bundle.key_pem.as_bytes(),
+            Some(bundle.cert_pem.as_bytes()),
+        )?;
+        assert_eq!(
+            mtls_cfg.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
         Ok(())
     }
 
     #[test]
-    fn load_rustls_rejects_empty_cert_or_invalid_key() {
+    fn load_rustls_rejects_empty_cert_or_invalid_key_or_empty_client_ca() -> Result<(), BoxError> {
         assert!(matches!(
             load_rustls_server_config(b"", b""),
             Err(ServerError::Tls(_))
         ));
+        let bundle = generate_self_signed_tls(&["localhost".to_owned()])?;
+        assert!(matches!(
+            load_rustls_server_config_with_client_ca(
+                bundle.cert_pem.as_bytes(),
+                bundle.key_pem.as_bytes(),
+                Some(b"")
+            ),
+            Err(ServerError::Tls(_))
+        ));
+        Ok(())
     }
 }

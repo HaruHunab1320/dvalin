@@ -2,15 +2,15 @@
 
 use dvalin_core::{ActorId, MetadataStore, NewAuditEvent, RepoId};
 
-use crate::auth::current_epoch_ms;
+use crate::auth::checked_epoch_ms;
 use crate::error::ServerError;
 
 /// Appends a structured audit event into `store` without panicking on storage failure.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError::Internal`] if JSON serialization fails or propagates storage failures
-/// from [`MetadataStore::append_audit_event`] as [`ServerError`].
+/// Returns [`ServerError::Internal`] if JSON serialization fails or the system clock is invalid,
+/// or propagates storage failures from [`MetadataStore::append_audit_event`] as [`ServerError`].
 pub async fn record_audit_event(
     store: &dyn MetadataStore,
     repo: Option<&RepoId>,
@@ -27,7 +27,7 @@ pub async fn record_audit_event(
         actor: actor.clone(),
         action: action.to_owned(),
         detail_json,
-        timestamp_ms: current_epoch_ms(),
+        timestamp_ms: checked_epoch_ms()?,
     };
 
     let _ = store.append_audit_event(&event).await?;

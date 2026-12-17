@@ -50,13 +50,14 @@ pub mod transport;
 pub mod vcs;
 
 pub use api::{
-    affected_paths, blame_path, diff_changesets, get_changeset, list_refs, list_tree, log_history,
-    read_file,
+    MAX_BLAME_LIMIT, MAX_LOG_LIMIT, MAX_READ_FILE_BYTES, affected_paths, blame_path,
+    diff_changesets, get_changeset, list_refs, list_tree, log_history, read_file,
 };
 pub use audit::record_audit_event;
 pub use auth::{
-    AuthVerifier, Ed25519Keypair, current_epoch_ms, decode_bearer_token, encode_bearer_token,
-    generate_keypair, mint_capability_token, mint_scoped_token,
+    AuthVerifier, DEFAULT_TOKEN_CLOCK_SKEW_MS, Ed25519Keypair, checked_epoch_ms, current_epoch_ms,
+    decode_bearer_token, encode_bearer_token, generate_keypair, mint_capability_token,
+    mint_scoped_token,
 };
 pub use error::ServerError;
 pub use ops::{
@@ -65,12 +66,17 @@ pub use ops::{
 };
 pub use tls::{
     TlsPemBundle, ensure_rustls_provider, generate_self_signed_tls, load_rustls_server_config,
+    load_rustls_server_config_with_client_ca,
 };
-pub use transport::{ServerHandle, ServerState, build_router, serve_listener};
+pub use transport::{
+    ForgeJobCoordinator, ForgeQueueSnapshot, InMemoryForgeQueue, MAX_GET_BATCH_IDS,
+    MAX_HAS_MANY_IDS, MAX_PUT_BATCH_OBJECTS, RevokeTokenRequest, RevokeTokenResponse, ServerHandle,
+    ServerState, SqliteForgeCoordinator, build_router, serve_listener,
+};
 pub use vcs::{
-    build_and_persist_snapshot, commit, commit_changeset, find_lca, land, land_changeset,
-    load_snapshot_from_cas, merge, merge_changesets, persist_snapshot_to_cas, rebase,
-    rebase_changeset,
+    MAX_LCA_DEPTH, MAX_REBASE_COMMITS, build_and_persist_snapshot, commit, commit_changeset,
+    find_lca, land, land_changeset, load_snapshot_from_cas, merge, merge_changesets,
+    persist_snapshot_to_cas, rebase, rebase_changeset,
 };
 
 /// Returns the canonical daemon component identifier.

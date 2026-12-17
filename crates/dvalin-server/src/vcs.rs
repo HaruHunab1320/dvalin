@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use dvalin_core::{
     BlobId, CanonicalPath, CasRefOutcome, CasStore, Changeset, ChangesetBody, ChangesetId,
-    DvalinError, EntryKind, FileMode, LeafKind, MerkleTreeSnapshot, MetadataStore, ObjectId,
-    PathDelta, Permission, RefName, RepoId, StoredChangeset, Tree, TreeId, TreeMergeConflict,
+    DvalinError, EntryKind, FileMode, LeafKind, MAX_MERKLE_WALK_DEPTH, MAX_MERKLE_WALK_ENTRIES,
+    MAX_MERKLE_WALK_NODES, MAX_PATH_BYTES, MerkleTreeSnapshot, MetadataStore, ObjectId, PathDelta,
+    Permission, RefName, RepoId, StoredChangeset, Tree, TreeId, TreeMergeConflict,
     TreeMergeConflictKind, TreeMergeOutcome, WalSeq, build_merkle_tree, diff_trees, merge_trees,
+    validate_symlink_chains, validate_tree_case_collisions,
 };
 use dvalin_proto::v1::{
     CommitRequest, CommitResponse, LandRequest, LandResponse, MergeConflictHunk, MergeRequest,
@@ -16,33 +18,64 @@ use dvalin_proto::v1::{
 };
 use serde_json::json;
 
-use crate::audit::record_audit_event;
-use crate::auth::current_epoch_ms;
+use crate::audit::{record_audit_best_effort, record_audit_event};
+use crate::auth::checked_epoch_ms;
 use crate::error::ServerError;
 use crate::transport::ServerState;
 
+/// Maximum ancestor graph traversal depth enforced during `find_lca` and `is_ancestor`.
+pub const MAX_LCA_DEPTH: usize = 4_096;
+
+/// Maximum number of commits replayed in a single `rebase` operation.
+pub const MAX_REBASE_COMMITS: usize = 256;
+
 const MAX_LAND_RETRIES: usize = 64;
+const CAS_BATCH_CHECK_CHUNK: usize = 10_000;
 
 enum SnapshotWalkStep {
     Enter {
         id: TreeId,
         dir: Option<CanonicalPath>,
+        depth: usize,
     },
     Exit {
         id: TreeId,
     },
 }
 
+fn check_merkle_walk_bounds(
+    depth: usize,
+    nodes_visited: usize,
+    entries_visited: usize,
+) -> Result<(), ServerError> {
+    if depth > MAX_MERKLE_WALK_DEPTH {
+        return Err(ServerError::from(DvalinError::InvalidTree(format!(
+            "Merkle tree walk depth {depth} exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})"
+        ))));
+    }
+    if nodes_visited > MAX_MERKLE_WALK_NODES {
+        return Err(ServerError::from(DvalinError::InvalidTree(format!(
+            "Merkle tree walk exceeded MAX_MERKLE_WALK_NODES ({MAX_MERKLE_WALK_NODES})"
+        ))));
+    }
+    if entries_visited > MAX_MERKLE_WALK_ENTRIES {
+        return Err(ServerError::from(DvalinError::InvalidTree(format!(
+            "Merkle tree walk exceeded MAX_MERKLE_WALK_ENTRIES ({MAX_MERKLE_WALK_ENTRIES})"
+        ))));
+    }
+    Ok(())
+}
+
 /// Recursively loads a complete [`MerkleTreeSnapshot`] rooted at `root` from `cas`.
 ///
 /// Reuses identical subtree [`TreeId`]s without duplicate `CasStore::get_tree` reads and rejects
-/// malformed or cyclic directory DAGs.
+/// malformed, cyclic, or oversized (`MAX_MERKLE_WALK_*`) directory DAGs.
 ///
 /// # Errors
 ///
 /// Returns [`ServerError::NotFound`] if any reachable tree node is missing from `cas`,
 /// [`ServerError::HashMismatch`] on digest mismatch, or [`ServerError::InvalidRequest`] on
-/// invalid tree entries or cycles.
+/// invalid tree entries, cycles, or Merkle walk bounds.
 pub async fn load_snapshot_from_cas(
     cas: &dyn CasStore,
     root: TreeId,
@@ -50,9 +83,12 @@ pub async fn load_snapshot_from_cas(
     let mut trees: BTreeMap<TreeId, Tree> = BTreeMap::new();
     let mut directory_hashes: BTreeMap<Option<CanonicalPath>, TreeId> = BTreeMap::new();
     let mut active: BTreeSet<TreeId> = BTreeSet::new();
+    let mut nodes_visited = 0_usize;
+    let mut entries_visited = 0_usize;
     let mut stack = vec![SnapshotWalkStep::Enter {
         id: root,
         dir: None,
+        depth: 0,
     }];
 
     while let Some(step) = stack.pop() {
@@ -60,7 +96,9 @@ pub async fn load_snapshot_from_cas(
             SnapshotWalkStep::Exit { id } => {
                 active.remove(&id);
             }
-            SnapshotWalkStep::Enter { id, dir } => {
+            SnapshotWalkStep::Enter { id, dir, depth } => {
+                nodes_visited = nodes_visited.saturating_add(1);
+                check_merkle_walk_bounds(depth, nodes_visited, entries_visited)?;
                 if !active.insert(id) {
                     return Err(ServerError::from(DvalinError::InvalidTree(format!(
                         "cycle detected in Merkle tree at `{id}`"
@@ -87,6 +125,8 @@ pub async fn load_snapshot_from_cas(
 
                 let mut children = Vec::new();
                 for entry in tree.entries() {
+                    entries_visited = entries_visited.saturating_add(1);
+                    check_merkle_walk_bounds(depth, nodes_visited, entries_visited)?;
                     if let EntryKind::Tree { id: child_id } = entry.kind {
                         if entry.mode != FileMode::Directory {
                             return Err(ServerError::from(DvalinError::InvalidTree(format!(
@@ -101,6 +141,7 @@ pub async fn load_snapshot_from_cas(
                         children.push(SnapshotWalkStep::Enter {
                             id: child_id,
                             dir: Some(child_dir),
+                            depth: depth.saturating_add(1),
                         });
                     }
                 }
@@ -185,8 +226,82 @@ async fn persist_merge_outputs_to_cas(
     persist_snapshot_to_cas(cas, snapshot).await
 }
 
+async fn load_verified_tree_into(
+    cas: &dyn CasStore,
+    cache: &mut BTreeMap<TreeId, Tree>,
+    id: TreeId,
+) -> Result<(), ServerError> {
+    if cache.contains_key(&id) {
+        return Ok(());
+    }
+    let tree = cas.get_tree(&id).await?;
+    let computed = tree.compute_id()?;
+    if computed != id {
+        return Err(ServerError::HashMismatch {
+            expected: id.to_hex(),
+            actual: computed.to_hex(),
+        });
+    }
+    cache.insert(id, tree);
+    Ok(())
+}
+
+fn push_single_sided_subtrees(
+    tree: &Tree,
+    old_side: bool,
+    depth: usize,
+    nodes_visited: usize,
+    entries_visited: &mut usize,
+    queue: &mut VecDeque<(Option<TreeId>, Option<TreeId>, usize)>,
+) -> Result<(), ServerError> {
+    let next_depth = depth.saturating_add(1);
+    for entry in tree.entries() {
+        *entries_visited = entries_visited.saturating_add(1);
+        check_merkle_walk_bounds(depth, nodes_visited, *entries_visited)?;
+        if let EntryKind::Tree { id } = entry.kind {
+            if old_side {
+                queue.push_back((Some(id), None, next_depth));
+            } else {
+                queue.push_back((None, Some(id), next_depth));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_paired_subtrees(
+    ot: &Tree,
+    nt: &Tree,
+    depth: usize,
+    nodes_visited: usize,
+    entries_visited: &mut usize,
+    queue: &mut VecDeque<(Option<TreeId>, Option<TreeId>, usize)>,
+) -> Result<(), ServerError> {
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for entry in ot.entries().chain(nt.entries()) {
+        *entries_visited = entries_visited.saturating_add(1);
+        check_merkle_walk_bounds(depth, nodes_visited, *entries_visited)?;
+        names.insert(entry.name.as_str());
+    }
+    let next_depth = depth.saturating_add(1);
+    for name in names {
+        let o_sub = ot.get(name).and_then(|e| match e.kind {
+            EntryKind::Tree { id } => Some(id),
+            _ => None,
+        });
+        let n_sub = nt.get(name).and_then(|e| match e.kind {
+            EntryKind::Tree { id } => Some(id),
+            _ => None,
+        });
+        if o_sub != n_sub {
+            queue.push_back((o_sub, n_sub, next_depth));
+        }
+    }
+    Ok(())
+}
+
 /// Incrementally loads only differing [`Tree`] nodes between `old_root` and `new_root` from `cas`,
-/// preserving `O(changed subtrees)` Merkle short-circuiting.
+/// preserving `O(changed subtrees)` Merkle short-circuiting while enforcing `MAX_MERKLE_WALK_*`.
 pub(crate) async fn load_differing_trees_from_cas(
     cas: &dyn CasStore,
     old_root: Option<TreeId>,
@@ -196,10 +311,12 @@ pub(crate) async fn load_differing_trees_from_cas(
     let mut new_trees = BTreeMap::new();
     let mut queue = VecDeque::new();
     let mut visited_pairs = HashSet::new();
+    let mut nodes_visited = 0_usize;
+    let mut entries_visited = 0_usize;
 
-    queue.push_back((old_root, new_root));
+    queue.push_back((old_root, new_root, 0_usize));
 
-    while let Some((old_opt, new_opt)) = queue.pop_front() {
+    while let Some((old_opt, new_opt, depth)) = queue.pop_front() {
         match (old_opt, new_opt) {
             (None, None) => {}
             (Some(oid), Some(nid)) if oid == nid => {}
@@ -207,36 +324,39 @@ pub(crate) async fn load_differing_trees_from_cas(
                 if !visited_pairs.insert((old_side, new_side)) {
                     continue;
                 }
-                if let Some(oid) = old_side
-                    && !old_trees.contains_key(&oid)
-                {
-                    let tree = cas.get_tree(&oid).await?;
-                    old_trees.insert(oid, tree);
+                nodes_visited = nodes_visited.saturating_add(1);
+                check_merkle_walk_bounds(depth, nodes_visited, entries_visited)?;
+
+                if let Some(oid) = old_side {
+                    load_verified_tree_into(cas, &mut old_trees, oid).await?;
                 }
-                if let Some(nid) = new_side
-                    && !new_trees.contains_key(&nid)
-                {
-                    let tree = cas.get_tree(&nid).await?;
-                    new_trees.insert(nid, tree);
+                if let Some(nid) = new_side {
+                    load_verified_tree_into(cas, &mut new_trees, nid).await?;
                 }
 
                 match (old_side, new_side) {
                     (Some(oid), None) => {
                         if let Some(t) = old_trees.get(&oid) {
-                            for entry in t.entries() {
-                                if let EntryKind::Tree { id } = entry.kind {
-                                    queue.push_back((Some(id), None));
-                                }
-                            }
+                            push_single_sided_subtrees(
+                                t,
+                                true,
+                                depth,
+                                nodes_visited,
+                                &mut entries_visited,
+                                &mut queue,
+                            )?;
                         }
                     }
                     (None, Some(nid)) => {
                         if let Some(t) = new_trees.get(&nid) {
-                            for entry in t.entries() {
-                                if let EntryKind::Tree { id } = entry.kind {
-                                    queue.push_back((None, Some(id)));
-                                }
-                            }
+                            push_single_sided_subtrees(
+                                t,
+                                false,
+                                depth,
+                                nodes_visited,
+                                &mut entries_visited,
+                                &mut queue,
+                            )?;
                         }
                     }
                     (Some(oid), Some(nid)) => {
@@ -246,28 +366,14 @@ pub(crate) async fn load_differing_trees_from_cas(
                         let nt = new_trees.get(&nid).ok_or_else(|| {
                             ServerError::Internal("missing loaded new tree".to_owned())
                         })?;
-
-                        let mut names: BTreeSet<&str> = BTreeSet::new();
-                        for entry in ot.entries() {
-                            names.insert(entry.name.as_str());
-                        }
-                        for entry in nt.entries() {
-                            names.insert(entry.name.as_str());
-                        }
-
-                        for name in names {
-                            let o_sub = ot.get(name).and_then(|e| match e.kind {
-                                EntryKind::Tree { id } => Some(id),
-                                _ => None,
-                            });
-                            let n_sub = nt.get(name).and_then(|e| match e.kind {
-                                EntryKind::Tree { id } => Some(id),
-                                _ => None,
-                            });
-                            if o_sub != n_sub {
-                                queue.push_back((o_sub, n_sub));
-                            }
-                        }
+                        push_paired_subtrees(
+                            ot,
+                            nt,
+                            depth,
+                            nodes_visited,
+                            &mut entries_visited,
+                            &mut queue,
+                        )?;
                     }
                     (None, None) => {}
                 }
@@ -307,6 +413,11 @@ async fn collect_ancestors(
     }
 
     while let Some((cid, dist)) = queue.pop_front() {
+        if dist > MAX_LCA_DEPTH {
+            return Err(ServerError::InvalidRequest(format!(
+                "changeset ancestry depth {dist} exceeds MAX_LCA_DEPTH ({MAX_LCA_DEPTH})"
+            )));
+        }
         if distances.contains_key(&cid) {
             continue;
         }
@@ -376,9 +487,14 @@ async fn is_ancestor(
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     visited.insert(*descendant);
-    queue.push_back(*descendant);
+    queue.push_back((*descendant, 0_usize));
 
-    while let Some(current) = queue.pop_front() {
+    while let Some((current, depth)) = queue.pop_front() {
+        if depth > MAX_LCA_DEPTH {
+            return Err(ServerError::InvalidRequest(format!(
+                "changeset ancestry depth {depth} exceeds MAX_LCA_DEPTH ({MAX_LCA_DEPTH})"
+            )));
+        }
         let Some(stored) = store.get_changeset(repo, &current).await? else {
             continue;
         };
@@ -387,7 +503,7 @@ async fn is_ancestor(
                 return Ok(true);
             }
             if visited.insert(*parent) {
-                queue.push_back(*parent);
+                queue.push_back((*parent, depth.saturating_add(1)));
             }
         }
     }
@@ -455,29 +571,306 @@ fn to_wire_conflict(conflict: TreeMergeConflict) -> PathConflict {
     }
 }
 
-/// Core server-side commit execution (without HTTP auth wrapper).
-///
-/// # Errors
-///
-/// Returns [`ServerError::NotFound`] if the root tree or any parent changeset is missing,
-/// [`ServerError::Conflict`] if `update_ref` CAS fails, or [`ServerError::InvalidRequest`] on
-/// invalid deltas or ref preconditions.
-pub async fn commit_changeset(
+struct CommitTreeWalk {
+    snapshot: MerkleTreeSnapshot,
+    leaf_blobs: BTreeSet<BlobId>,
+    all_paths: Vec<CanonicalPath>,
+    symlink_refs: Vec<(CanonicalPath, BlobId)>,
+}
+
+async fn ensure_tree_owned_if_required(
+    store: &dyn MetadataStore,
+    repo: &RepoId,
+    tree_id: TreeId,
+    verify_repo_ownership: bool,
+    owned_trees: &mut HashSet<TreeId>,
+) -> Result<(), ServerError> {
+    if !verify_repo_ownership || owned_trees.contains(&tree_id) {
+        return Ok(());
+    }
+    let flags = store
+        .repo_owns_objects(repo, &[ObjectId::Tree(tree_id)])
+        .await?;
+    if !flags.first().copied().unwrap_or(false) {
+        return Err(ServerError::NotFound {
+            entity: "tree".to_owned(),
+            key: tree_id.to_hex(),
+        });
+    }
+    owned_trees.insert(tree_id);
+    Ok(())
+}
+
+struct CommitWalkStats {
+    nodes_visited: usize,
+    entries_visited: usize,
+    leaf_blobs: BTreeSet<BlobId>,
+    all_paths: Vec<CanonicalPath>,
+    symlink_refs: Vec<(CanonicalPath, BlobId)>,
+}
+
+fn collect_tree_children_for_commit(
+    tree: &Tree,
+    dir: Option<&CanonicalPath>,
+    depth: usize,
+    stats: &mut CommitWalkStats,
+) -> Result<Vec<SnapshotWalkStep>, ServerError> {
+    let mut children = Vec::new();
+    for entry in tree.entries() {
+        stats.entries_visited = stats.entries_visited.saturating_add(1);
+        check_merkle_walk_bounds(depth, stats.nodes_visited, stats.entries_visited)?;
+        let child_path = match dir {
+            None => CanonicalPath::parse(&entry.name)?,
+            Some(parent) => parent.join_segment(&entry.name)?,
+        };
+        stats.all_paths.push(child_path.clone());
+        match entry.kind {
+            EntryKind::Tree { id: child_id } => {
+                if entry.mode != FileMode::Directory {
+                    return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                        "directory entry `{child_path}` has non-directory mode {:?}",
+                        entry.mode
+                    ))));
+                }
+                children.push(SnapshotWalkStep::Enter {
+                    id: child_id,
+                    dir: Some(child_path),
+                    depth: depth.saturating_add(1),
+                });
+            }
+            EntryKind::Blob { id: blob_id, .. } => {
+                if !matches!(entry.mode, FileMode::Regular | FileMode::Executable) {
+                    return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                        "blob entry `{child_path}` has non-file mode {:?}",
+                        entry.mode
+                    ))));
+                }
+                stats.leaf_blobs.insert(blob_id);
+            }
+            EntryKind::Symlink { target } => {
+                if entry.mode != FileMode::Symlink {
+                    return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                        "symlink entry `{child_path}` has non-symlink mode {:?}",
+                        entry.mode
+                    ))));
+                }
+                stats.leaf_blobs.insert(target);
+                stats.symlink_refs.push((child_path, target));
+            }
+        }
+    }
+    Ok(children)
+}
+
+async fn walk_and_collect_commit_tree(
     cas: &dyn CasStore,
     store: &dyn MetadataStore,
+    repo: &RepoId,
+    root: TreeId,
+    verify_repo_ownership: bool,
+) -> Result<CommitTreeWalk, ServerError> {
+    let mut trees: BTreeMap<TreeId, Tree> = BTreeMap::new();
+    let mut directory_hashes: BTreeMap<Option<CanonicalPath>, TreeId> = BTreeMap::new();
+    let mut active: BTreeSet<TreeId> = BTreeSet::new();
+    let mut owned_trees: HashSet<TreeId> = HashSet::new();
+    let mut stats = CommitWalkStats {
+        nodes_visited: 0,
+        entries_visited: 0,
+        leaf_blobs: BTreeSet::new(),
+        all_paths: Vec::new(),
+        symlink_refs: Vec::new(),
+    };
+    let mut stack = vec![SnapshotWalkStep::Enter {
+        id: root,
+        dir: None,
+        depth: 0,
+    }];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            SnapshotWalkStep::Exit { id } => {
+                active.remove(&id);
+            }
+            SnapshotWalkStep::Enter { id, dir, depth } => {
+                stats.nodes_visited = stats.nodes_visited.saturating_add(1);
+                check_merkle_walk_bounds(depth, stats.nodes_visited, stats.entries_visited)?;
+                if !active.insert(id) {
+                    return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                        "cycle detected in Merkle tree at `{id}`"
+                    ))));
+                }
+
+                let tree = match trees.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        ensure_tree_owned_if_required(
+                            store,
+                            repo,
+                            id,
+                            verify_repo_ownership,
+                            &mut owned_trees,
+                        )
+                        .await?;
+                        let fetched = cas.get_tree(&id).await?;
+                        let computed = fetched.compute_id()?;
+                        if computed != id {
+                            return Err(ServerError::HashMismatch {
+                                expected: id.to_hex(),
+                                actual: computed.to_hex(),
+                            });
+                        }
+                        slot.insert(fetched)
+                    }
+                };
+
+                directory_hashes.insert(dir.clone(), id);
+                stack.push(SnapshotWalkStep::Exit { id });
+
+                let children =
+                    collect_tree_children_for_commit(tree, dir.as_ref(), depth, &mut stats)?;
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
+    Ok(CommitTreeWalk {
+        snapshot: MerkleTreeSnapshot {
+            root,
+            trees,
+            directory_hashes,
+        },
+        leaf_blobs: stats.leaf_blobs,
+        all_paths: stats.all_paths,
+        symlink_refs: stats.symlink_refs,
+    })
+}
+
+async fn verify_commit_blobs_and_symlinks(
+    cas: &dyn CasStore,
+    store: &dyn MetadataStore,
+    repo: &RepoId,
+    walk: &CommitTreeWalk,
+    verify_repo_ownership: bool,
+) -> Result<Vec<ObjectId>, ServerError> {
+    let blob_objs: Vec<ObjectId> = walk
+        .leaf_blobs
+        .iter()
+        .copied()
+        .map(ObjectId::Blob)
+        .collect();
+    if verify_repo_ownership && !blob_objs.is_empty() {
+        for chunk in blob_objs.chunks(CAS_BATCH_CHECK_CHUNK) {
+            let owned = store.repo_owns_objects(repo, chunk).await?;
+            for (obj_id, is_owned) in chunk.iter().zip(owned) {
+                if !is_owned {
+                    return Err(ServerError::NotFound {
+                        entity: "blob".to_owned(),
+                        key: obj_id.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if !blob_objs.is_empty() {
+        for chunk in blob_objs.chunks(CAS_BATCH_CHECK_CHUNK) {
+            let present = cas.has_many(chunk).await?;
+            for (obj_id, exists) in chunk.iter().zip(present) {
+                if !exists {
+                    return Err(ServerError::NotFound {
+                        entity: "blob".to_owned(),
+                        key: obj_id.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    validate_tree_case_collisions(walk.all_paths.iter())?;
+
+    if !walk.symlink_refs.is_empty() {
+        let mut target_strings: BTreeMap<BlobId, String> = BTreeMap::new();
+        for (_, target_blob) in &walk.symlink_refs {
+            if target_strings.contains_key(target_blob) {
+                continue;
+            }
+            let raw = cas.get_blob(target_blob).await?;
+            if raw.len() > MAX_PATH_BYTES {
+                return Err(ServerError::from(DvalinError::InvalidPath {
+                    path: target_blob.to_hex(),
+                    reason: format!("symlink target blob exceeds {MAX_PATH_BYTES} bytes"),
+                }));
+            }
+            let target_str = String::from_utf8(raw).map_err(|err| {
+                ServerError::InvalidRequest(format!(
+                    "symlink target blob `{target_blob}` is not valid UTF-8: {err}"
+                ))
+            })?;
+            target_strings.insert(*target_blob, target_str);
+        }
+
+        let mut pairs: Vec<(&CanonicalPath, &str)> = Vec::with_capacity(walk.symlink_refs.len());
+        for (path, target_blob) in &walk.symlink_refs {
+            let target_str = target_strings.get(target_blob).ok_or_else(|| {
+                ServerError::Internal("missing decoded symlink target".to_owned())
+            })?;
+            pairs.push((path, target_str.as_str()));
+        }
+        validate_symlink_chains(pairs)?;
+    }
+
+    let mut all_object_ids: Vec<ObjectId> = walk
+        .snapshot
+        .trees
+        .keys()
+        .copied()
+        .map(ObjectId::Tree)
+        .collect();
+    all_object_ids.extend(blob_objs);
+    Ok(all_object_ids)
+}
+
+async fn compute_server_deltas(
+    cas: &dyn CasStore,
+    store: &dyn MetadataStore,
+    repo: &RepoId,
+    parents: &[ChangesetId],
+    new_snap: &MerkleTreeSnapshot,
+) -> Result<Vec<PathDelta>, ServerError> {
+    let mut first_parent_tree = None;
+    for (idx, parent_id) in parents.iter().enumerate() {
+        let parent = require_changeset(store, repo, parent_id).await?;
+        if idx == 0 {
+            first_parent_tree = Some(parent.changeset.tree);
+        }
+    }
+    match first_parent_tree {
+        None => {
+            let empty: BTreeMap<TreeId, Tree> = BTreeMap::new();
+            Ok(diff_trees(None, Some(&new_snap.root), &empty, new_snap)?)
+        }
+        Some(parent_tree) if parent_tree == new_snap.root => Ok(Vec::new()),
+        Some(parent_tree) => {
+            let (old_map, _) =
+                load_differing_trees_from_cas(cas, Some(parent_tree), Some(new_snap.root)).await?;
+            Ok(diff_trees(
+                Some(&parent_tree),
+                Some(&new_snap.root),
+                &old_map,
+                new_snap,
+            )?)
+        }
+    }
+}
+
+async fn persist_validated_commit(
+    store: &dyn MetadataStore,
     req: CommitRequest,
+    server_deltas: Vec<PathDelta>,
+    record_objects: Option<&[ObjectId]>,
 ) -> Result<CommitResponse, ServerError> {
-    if req.update_ref.is_none() && req.expected_ref_target.is_some() {
-        return Err(ServerError::InvalidRequest(
-            "expected_ref_target cannot be set without update_ref".to_owned(),
-        ));
-    }
-
-    let _ = load_snapshot_from_cas(cas, req.tree).await?;
-    for parent_id in &req.parents {
-        let _ = require_changeset(store, &req.repo, parent_id).await?;
-    }
-
     if let Some(ref_name) = &req.update_ref {
         let current = store.get_ref(&req.repo, ref_name).await?;
         let current_target = current.as_ref().map(|r| r.target);
@@ -492,18 +885,26 @@ pub async fn commit_changeset(
         }
     }
 
+    let now_ms = checked_epoch_ms()?;
     let changeset = Changeset::from_body(ChangesetBody {
         repo: req.repo.clone(),
         parents: req.parents,
         tree: req.tree,
         author: req.author,
-        timestamp_ms: current_epoch_ms(),
+        timestamp_ms: now_ms,
         message: req.message,
-        deltas: req.deltas,
+        deltas: server_deltas,
         metadata: BTreeMap::new(),
     })?;
 
     let stored = store.append_changeset(&changeset).await?;
+    if let Some(object_ids) = record_objects
+        && !object_ids.is_empty()
+    {
+        store
+            .record_repo_objects(&req.repo, object_ids, now_ms)
+            .await?;
+    }
 
     let ref_version = if let Some(ref_name) = &req.update_ref {
         match store
@@ -538,27 +939,94 @@ pub async fn commit_changeset(
     })
 }
 
-/// Executes an authorized server-side commit and records an audit event.
-///
-/// # Errors
-///
-/// Returns [`ServerError::PermissionDenied`] if the token lacks `Write` on any delta path (or
-/// `Land` when `update_ref` is set), plus errors from [`commit_changeset`].
-pub async fn commit(
+async fn authorize_actor_identity(
     state: &ServerState,
     token: &SignedCapabilityToken,
-    req: CommitRequest,
-) -> Result<CommitResponse, ServerError> {
-    if req.deltas.is_empty() {
+    author: &dvalin_core::ActorId,
+    repo: &RepoId,
+    route: &str,
+) -> Result<(), ServerError> {
+    if author != &token.payload.subject
+        && !token.payload.scope.permissions.contains(&Permission::Admin)
+    {
+        record_audit_best_effort(
+            &*state.store,
+            Some(repo),
+            &token.payload.subject,
+            "auth.denied",
+            json!({
+                "route": route,
+                "token_id": token.payload.token_id,
+                "claimed_author": author,
+                "reason": "author impersonation requires Admin permission",
+            }),
+        )
+        .await;
+        return Err(ServerError::PermissionDenied(format!(
+            "actor `{}` cannot author operations as `{author}` in `{repo}` without `Admin` permission",
+            token.payload.subject
+        )));
+    }
+    Ok(())
+}
+
+async fn authorize_commit_preliminary(
+    state: &ServerState,
+    token: &SignedCapabilityToken,
+    req: &CommitRequest,
+) -> Result<(), ServerError> {
+    let has_repo_write = token.payload.scope.repo == req.repo
+        && (token.payload.scope.permissions.contains(&Permission::Admin)
+            || token.payload.scope.permissions.contains(&Permission::Write));
+    if !has_repo_write {
+        let err = ServerError::PermissionDenied(format!(
+            "actor `{}` lacks `Write` capability on `{}`",
+            token.payload.subject, req.repo
+        ));
+        record_audit_best_effort(
+            &*state.store,
+            Some(&req.repo),
+            &token.payload.subject,
+            "auth.denied",
+            json!({
+                "route": "/v1/vcs/commit",
+                "token_id": token.payload.token_id,
+                "token_repo": token.payload.scope.repo,
+                "target_repo": req.repo,
+                "permission": Permission::Write,
+                "reason": err.to_string(),
+            }),
+        )
+        .await;
+        return Err(err);
+    }
+
+    authorize_actor_identity(state, token, &req.author, &req.repo, "/v1/vcs/commit").await?;
+
+    if req.update_ref.is_some() {
         state
-            .authorize(token, &req.repo, Permission::Write, None, "/v1/vcs/commit")
+            .authorize(token, &req.repo, Permission::Land, None, "/v1/vcs/commit")
+            .await?;
+    }
+    Ok(())
+}
+
+async fn authorize_server_deltas(
+    state: &ServerState,
+    token: &SignedCapabilityToken,
+    repo: &RepoId,
+    server_deltas: &[PathDelta],
+) -> Result<(), ServerError> {
+    if server_deltas.is_empty() {
+        state
+            .authorize(token, repo, Permission::Write, None, "/v1/vcs/commit")
             .await?;
     } else {
-        for delta in &req.deltas {
+        for delta in server_deltas {
             state
                 .authorize(
                     token,
-                    &req.repo,
+                    repo,
                     Permission::Write,
                     Some(&delta.path),
                     "/v1/vcs/commit",
@@ -566,15 +1034,128 @@ pub async fn commit(
                 .await?;
         }
     }
-    if req.update_ref.is_some() {
-        state
-            .authorize(token, &req.repo, Permission::Land, None, "/v1/vcs/commit")
+    Ok(())
+}
+
+/// Core server-side commit execution (without HTTP auth wrapper).
+///
+/// Walks `req.tree` (enforcing `MAX_MERKLE_WALK_*`), verifies all leaf blobs exist in `cas`,
+/// validates path case collisions and multi-hop symlink chains, computes authoritative
+/// `server_deltas` via [`diff_trees`] (ignoring client-supplied `req.deltas`), persists the
+/// changeset, records object ownership under `req.repo`, and optionally advances `req.update_ref`.
+///
+/// # Errors
+///
+/// Returns [`ServerError::NotFound`] if the root tree, any leaf blob, or any parent changeset is
+/// missing, [`ServerError::Conflict`] if `update_ref` CAS fails, or [`ServerError::InvalidRequest`]
+/// on malformed trees, case collisions, escaping symlinks, or invalid ref preconditions.
+pub async fn commit_changeset(
+    cas: &dyn CasStore,
+    store: &dyn MetadataStore,
+    req: CommitRequest,
+) -> Result<CommitResponse, ServerError> {
+    if req.update_ref.is_none() && req.expected_ref_target.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "expected_ref_target cannot be set without update_ref".to_owned(),
+        ));
+    }
+
+    let walk = walk_and_collect_commit_tree(cas, store, &req.repo, req.tree, false).await?;
+    let all_object_ids =
+        verify_commit_blobs_and_symlinks(cas, store, &req.repo, &walk, false).await?;
+    let server_deltas =
+        compute_server_deltas(cas, store, &req.repo, &req.parents, &walk.snapshot).await?;
+
+    persist_validated_commit(store, req, server_deltas, Some(&all_object_ids)).await
+}
+
+/// Executes an authorized server-side commit and records an audit event.
+///
+/// Enforces actor identity (`req.author == token.payload.subject || Admin`), per-repo CAS object
+/// ownership, authoritative server-side delta computation via [`diff_trees`] (ignoring
+/// client-supplied `req.deltas`), and `Permission::Write` across every path in `server_deltas`.
+///
+/// # Errors
+///
+/// Returns [`ServerError::PermissionDenied`] on author impersonation or missing `Write`/`Land`
+/// capability on any server-computed delta path, [`ServerError::NotFound`] if any tree/blob is
+/// missing or unowned by `req.repo`, [`ServerError::Conflict`] on `update_ref` mismatch, or
+/// [`ServerError::InvalidRequest`] on invalid tree/symlink/ref inputs.
+pub async fn commit(
+    state: &ServerState,
+    token: &SignedCapabilityToken,
+    req: CommitRequest,
+) -> Result<CommitResponse, ServerError> {
+    if let Err(err) = authorize_commit_preliminary(state, token, &req).await {
+        record_audit_best_effort(
+            &*state.store,
+            Some(&req.repo),
+            &token.payload.subject,
+            "vcs.commit.denied",
+            json!({ "author": req.author, "reason": err.to_string() }),
+        )
+        .await;
+        return Err(err);
+    }
+
+    if req.update_ref.is_none() && req.expected_ref_target.is_some() {
+        return Err(ServerError::InvalidRequest(
+            "expected_ref_target cannot be set without update_ref".to_owned(),
+        ));
+    }
+
+    let walk =
+        walk_and_collect_commit_tree(&*state.cas, &*state.store, &req.repo, req.tree, true).await?;
+    let _all_object_ids =
+        verify_commit_blobs_and_symlinks(&*state.cas, &*state.store, &req.repo, &walk, true)
             .await?;
+    let server_deltas = compute_server_deltas(
+        &*state.cas,
+        &*state.store,
+        &req.repo,
+        &req.parents,
+        &walk.snapshot,
+    )
+    .await?;
+
+    if let Err(err) = authorize_server_deltas(state, token, &req.repo, &server_deltas).await {
+        record_audit_best_effort(
+            &*state.store,
+            Some(&req.repo),
+            &token.payload.subject,
+            "vcs.commit.denied",
+            json!({
+                "author": req.author,
+                "delta_count": server_deltas.len(),
+                "reason": err.to_string(),
+            }),
+        )
+        .await;
+        return Err(err);
     }
 
     let repo = req.repo.clone();
     let update_ref = req.update_ref.clone();
-    let response = commit_changeset(&*state.cas, &*state.store, req).await?;
+    let response = match persist_validated_commit(&*state.store, req, server_deltas, None).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            if let ServerError::Conflict { resource, detail } = &err {
+                record_audit_best_effort(
+                    &*state.store,
+                    Some(&repo),
+                    &token.payload.subject,
+                    "vcs.commit.conflict",
+                    json!({
+                        "resource": resource,
+                        "detail": detail,
+                        "update_ref": update_ref,
+                    }),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     record_audit_event(
         &*state.store,
@@ -614,6 +1195,14 @@ async fn perform_three_way_merge(
             merged_blobs,
         } => {
             persist_merge_outputs_to_cas(cas, &snapshot, &merged_blobs).await?;
+            let mut created_ids: Vec<ObjectId> =
+                snapshot.trees.keys().copied().map(ObjectId::Tree).collect();
+            created_ids.extend(merged_blobs.keys().copied().map(ObjectId::Blob));
+            if !created_ids.is_empty() {
+                store
+                    .record_repo_objects(repo, &created_ids, checked_epoch_ms()?)
+                    .await?;
+            }
             let deltas = diff_trees(
                 Some(&ours_snap.root),
                 Some(&snapshot.root),
@@ -683,7 +1272,7 @@ pub async fn merge_changesets(
                 parents: vec![req.ours, req.theirs],
                 tree: merged_tree,
                 author: req.author,
-                timestamp_ms: current_epoch_ms(),
+                timestamp_ms: checked_epoch_ms()?,
                 message: req.message,
                 deltas,
                 metadata: BTreeMap::new(),
@@ -737,6 +1326,7 @@ pub async fn merge(
     state
         .authorize(token, &req.repo, Permission::Write, None, "/v1/vcs/merge")
         .await?;
+    authorize_actor_identity(state, token, &req.author, &req.repo, "/v1/vcs/merge").await?;
     if req.target_ref.is_some() {
         state
             .authorize(token, &req.repo, Permission::Land, None, "/v1/vcs/merge")
@@ -793,6 +1383,11 @@ async fn collect_replay_stack(
             return Err(ServerError::InvalidRequest(
                 "cycle detected while collecting rebase stack".to_owned(),
             ));
+        }
+        if stack.len() >= MAX_REBASE_COMMITS {
+            return Err(ServerError::InvalidRequest(format!(
+                "rebase stack exceeds MAX_REBASE_COMMITS ({MAX_REBASE_COMMITS})"
+            )));
         }
         let stored = require_changeset(store, repo, &cursor).await?;
         let next = stored.changeset.parents.first().copied();
@@ -867,7 +1462,7 @@ pub async fn rebase_changeset(
                     parents: vec![current_tip.changeset.id],
                     tree: snapshot.root,
                     author: req.author.clone(),
-                    timestamp_ms: current_epoch_ms(),
+                    timestamp_ms: checked_epoch_ms()?,
                     message: commit.message,
                     deltas,
                     metadata: commit.metadata,
@@ -897,6 +1492,7 @@ pub async fn rebase(
     state
         .authorize(token, &req.repo, Permission::Write, None, "/v1/vcs/rebase")
         .await?;
+    authorize_actor_identity(state, token, &req.author, &req.repo, "/v1/vcs/rebase").await?;
 
     let repo = req.repo.clone();
     let response = rebase_changeset(&*state.cas, &*state.store, req).await?;
@@ -949,7 +1545,7 @@ async fn try_create_new_ref(
             target_ref,
             None,
             &candidate.changeset.id,
-            current_epoch_ms(),
+            checked_epoch_ms()?,
         )
         .await?
     {
@@ -995,7 +1591,7 @@ async fn try_land_onto_existing_ref(
             (
                 cand_stored.changeset.id,
                 cand_stored.seq,
-                current_epoch_ms(),
+                checked_epoch_ms()?,
             )
         } else {
             let current_stored = require_changeset(store, &req.repo, &current_head).await?;
@@ -1023,7 +1619,7 @@ async fn try_land_onto_existing_ref(
                         parents: vec![current_head, cand_stored.changeset.id],
                         tree: snapshot.root,
                         author: req.author.clone(),
-                        timestamp_ms: current_epoch_ms(),
+                        timestamp_ms: checked_epoch_ms()?,
                         message: format!(
                             "land {}: {}",
                             cand_stored.changeset.id, cand_stored.changeset.message
@@ -1127,41 +1723,68 @@ pub async fn land(
     state
         .authorize(token, &req.repo, Permission::Land, None, "/v1/vcs/land")
         .await?;
+    authorize_actor_identity(state, token, &req.author, &req.repo, "/v1/vcs/land").await?;
 
     let repo = req.repo.clone();
     let target_ref = req.target_ref.clone();
     let candidate = req.changeset;
-    let response = land_changeset(&*state.cas, &*state.store, req).await?;
+    let response = match land_changeset(&*state.cas, &*state.store, req).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            if let ServerError::Conflict { resource, detail } = &err {
+                record_audit_best_effort(
+                    &*state.store,
+                    Some(&repo),
+                    &token.payload.subject,
+                    "vcs.land.conflict",
+                    json!({
+                        "candidate": candidate,
+                        "target_ref": target_ref,
+                        "resource": resource,
+                        "detail": detail,
+                    }),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
-    let detail = match &response {
+    let (action, detail) = match &response {
         LandResponse::Landed {
             head,
             ref_version,
             seq,
-        } => json!({
-            "status": "landed",
-            "candidate": candidate,
-            "target_ref": target_ref,
-            "head": head,
-            "ref_version": ref_version,
-            "seq": seq,
-        }),
+        } => (
+            "vcs.land",
+            json!({
+                "status": "landed",
+                "candidate": candidate,
+                "target_ref": target_ref,
+                "head": head,
+                "ref_version": ref_version,
+                "seq": seq,
+            }),
+        ),
         LandResponse::Conflicts {
             current_head,
             conflicts,
-        } => json!({
-            "status": "conflicts",
-            "candidate": candidate,
-            "target_ref": target_ref,
-            "current_head": current_head,
-            "conflict_count": conflicts.len(),
-        }),
+        } => (
+            "vcs.land.conflict",
+            json!({
+                "status": "conflicts",
+                "candidate": candidate,
+                "target_ref": target_ref,
+                "current_head": current_head,
+                "conflict_count": conflicts.len(),
+            }),
+        ),
     };
     record_audit_event(
         &*state.store,
         Some(&repo),
         &token.payload.subject,
-        "vcs.land",
+        action,
         detail,
     )
     .await?;

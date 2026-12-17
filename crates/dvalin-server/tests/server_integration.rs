@@ -12,8 +12,8 @@ use std::sync::Arc;
 use dvalin_cas::{DEFAULT_CHUNK_SIZE, LocalCasConfig, LocalNvmeCas};
 use dvalin_core::{
     ActorId, BlobId, CanonicalPath, CapabilityScope, ChangesetId, DeltaKind, EntryKind, FileMode,
-    MetadataStore, ObjectId, PathDelta, Permission, RefName, RefRecord, RepoId, StoredChangeset,
-    Tree, TreeEntry, TreeId,
+    LeafEntry, LeafKind, MerkleTreeSnapshot, MetadataStore, ObjectId, PathDelta, Permission,
+    RefName, RefRecord, RepoId, StoredChangeset, Tree, TreeEntry, TreeId, build_merkle_tree,
 };
 use dvalin_proto::v1::{
     AffectedPathsRequest, AffectedPathsResponse, ApiError, ApiErrorCode, BlamePathRequest,
@@ -24,9 +24,9 @@ use dvalin_proto::v1::{
     ReadFileRequest, ReadFileResponse, RebaseRequest,
 };
 use dvalin_server::{
-    AuthVerifier, Ed25519Keypair, ServerHandle, ServerState, build_and_persist_snapshot,
-    current_epoch_ms, encode_bearer_token, ensure_rustls_provider, generate_keypair,
-    generate_self_signed_tls, load_rustls_server_config, mint_scoped_token,
+    AuthVerifier, Ed25519Keypair, ServerHandle, ServerState, current_epoch_ms, encode_bearer_token,
+    ensure_rustls_provider, generate_keypair, generate_self_signed_tls, load_rustls_server_config,
+    mint_scoped_token,
 };
 use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
 use serde::Serialize;
@@ -37,7 +37,6 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 struct TestHarness {
     _dir: tempfile::TempDir,
-    cas: Arc<LocalNvmeCas>,
     store: Arc<SqliteMetadataStore>,
     issuer: Ed25519Keypair,
     repo: RepoId,
@@ -66,19 +65,22 @@ impl TestHarness {
                 load_rustls_server_config(bundle.cert_pem.as_bytes(), bundle.key_pem.as_bytes())?;
             let cert = reqwest::Certificate::from_pem(bundle.cert_pem.as_bytes())?;
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .use_rustls_tls()
                 .add_root_certificate(cert)
                 .build()?;
             (Some(tls), client)
         } else {
-            let client = reqwest::Client::builder().http2_prior_knowledge().build()?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .http2_prior_knowledge()
+                .build()?;
             (None, client)
         };
 
         let server = ServerHandle::spawn_test_server(tls_cfg, state).await?;
         Ok(Self {
             _dir: dir,
-            cas,
             store,
             issuer,
             repo: RepoId::parse("dvalin")?,
@@ -166,9 +168,81 @@ struct CommitSpec<'a> {
     parents: Vec<ChangesetId>,
     files: &'a [(&'a str, FileMode, &'a [u8])],
     deltas: Vec<(&'a str, DeltaKind)>,
+    author: &'a str,
     message: &'a str,
     update_ref: Option<&'a str>,
     expected_ref_target: Option<ChangesetId>,
+}
+
+async fn upload_snapshot_via_http(
+    harness: &TestHarness,
+    bearer: &str,
+    files: &[(&str, FileMode, &[u8])],
+) -> Result<MerkleTreeSnapshot, Box<dyn Error>> {
+    let mut leaves = Vec::with_capacity(files.len());
+    let mut blob_bytes = std::collections::BTreeMap::new();
+    for &(raw_path, mode, bytes) in files {
+        let path = CanonicalPath::parse(raw_path)?;
+        let blob_id = BlobId::hash_bytes(bytes);
+        blob_bytes.insert(blob_id, bytes);
+        let kind = match mode {
+            FileMode::Symlink => LeafKind::Symlink { target: blob_id },
+            FileMode::Regular | FileMode::Executable => LeafKind::Blob {
+                id: blob_id,
+                size: u64::try_from(bytes.len())?,
+            },
+            FileMode::Directory => return Err("directory mode invalid for leaf".into()),
+        };
+        leaves.push(LeafEntry::new(path, mode, kind)?);
+    }
+    let snap = build_merkle_tree(leaves)?;
+
+    let mut frames = Vec::new();
+    let mut count = 0_u64;
+    for (blob_id, bytes) in blob_bytes {
+        let obj_id = ObjectId::Blob(blob_id);
+        frames.push(CasStreamFrame::Header {
+            id: obj_id,
+            uncompressed_size: u64::try_from(bytes.len())?,
+            encoding: ObjectEncoding::Raw,
+        });
+        for (idx, chunk) in bytes.chunks(32 * 1024).enumerate() {
+            frames.push(CasStreamFrame::Chunk {
+                id: obj_id,
+                chunk_index: u32::try_from(idx)?,
+                data: chunk.to_vec(),
+            });
+        }
+        frames.push(CasStreamFrame::EndOfObject { id: obj_id });
+        count = count.saturating_add(1);
+    }
+    for (tree_id, tree) in &snap.trees {
+        let bytes = tree.canonical_bytes()?;
+        let obj_id = ObjectId::Tree(*tree_id);
+        frames.push(CasStreamFrame::Header {
+            id: obj_id,
+            uncompressed_size: u64::try_from(bytes.len())?,
+            encoding: ObjectEncoding::Raw,
+        });
+        for (idx, chunk) in bytes.chunks(32 * 1024).enumerate() {
+            frames.push(CasStreamFrame::Chunk {
+                id: obj_id,
+                chunk_index: u32::try_from(idx)?,
+                data: chunk.to_vec(),
+            });
+        }
+        frames.push(CasStreamFrame::EndOfObject { id: obj_id });
+        count = count.saturating_add(1);
+    }
+    frames.push(CasStreamFrame::Done {
+        object_count: count,
+    });
+
+    let (put_status, _): (_, PutBatchResponse) = harness
+        .post_json("/v1/cas/put-batch", bearer, &frames)
+        .await?;
+    assert_eq!(put_status, reqwest::StatusCode::OK);
+    Ok(snap)
 }
 
 async fn seed_commit(
@@ -176,7 +250,7 @@ async fn seed_commit(
     bearer: &str,
     spec: CommitSpec<'_>,
 ) -> Result<CommitResponse, Box<dyn Error>> {
-    let snap = build_and_persist_snapshot(&*harness.cas, spec.files).await?;
+    let snap = upload_snapshot_via_http(harness, bearer, spec.files).await?;
     let deltas = spec
         .deltas
         .into_iter()
@@ -192,7 +266,7 @@ async fn seed_commit(
         repo: harness.repo.clone(),
         parents: spec.parents,
         tree: snap.root,
-        author: ActorId::parse("agent:seed")?,
+        author: ActorId::parse(spec.author)?,
         message: spec.message.to_owned(),
         deltas,
         update_ref,
@@ -540,6 +614,7 @@ async fn security_rejects_forged_expired_wrong_repo_prefix_escape_and_audits() -
                 ("crates/dvalin-server/src/lib.rs", DeltaKind::Added),
                 ("crates/dvalin-core/src/lib.rs", DeltaKind::Added),
             ],
+            author: "agent:admin-seed",
             message: "seed",
             update_ref: Some("refs/heads/main"),
             expected_ref_target: None,
@@ -595,7 +670,7 @@ async fn run_concurrent_lands(
 ) -> Result<(), Box<dyn Error>> {
     let expected = candidate_ids.len();
     let mut tasks = JoinSet::new();
-    for (idx, cs_id) in candidate_ids.into_iter().enumerate() {
+    for cs_id in candidate_ids {
         let client = harness.client.clone();
         let url = format!("{}/v1/vcs/land", harness.server.base_url());
         let bearer = bearer.to_owned();
@@ -606,7 +681,7 @@ async fn run_concurrent_lands(
                 repo,
                 changeset: cs_id,
                 target_ref,
-                author: ActorId::parse(&format!("agent:worker-{idx}"))?,
+                author: ActorId::parse("agent:lander")?,
                 expected_head: None,
             };
             let resp = client
@@ -663,6 +738,7 @@ async fn setup_concurrent_land_candidates(
                 ("dir1/file_1.txt", DeltaKind::Added),
                 ("shared.txt", DeltaKind::Modified),
             ],
+            author: "agent:lander",
             message: "agent 1 edit",
             update_ref: None,
             expected_ref_target: None,
@@ -687,6 +763,7 @@ async fn setup_concurrent_land_candidates(
                 ("dir2/file_2.txt", DeltaKind::Added),
                 ("shared.txt", DeltaKind::Modified),
             ],
+            author: "agent:lander",
             message: "agent 2 edit",
             update_ref: None,
             expected_ref_target: None,
@@ -708,6 +785,7 @@ async fn setup_concurrent_land_candidates(
                     (&fname, FileMode::Regular, content.as_bytes()),
                 ],
                 deltas: vec![(&fname, DeltaKind::Added)],
+                author: "agent:lander",
                 message: &format!("agent {idx} edit"),
                 update_ref: None,
                 expected_ref_target: None,
@@ -735,6 +813,7 @@ async fn concurrent_non_overlapping_land_merges_cleanly_while_conflicts_report_h
             parents: Vec::new(),
             files: &[("shared.txt", FileMode::Regular, base_shared)],
             deltas: vec![("shared.txt", DeltaKind::Added)],
+            author: "agent:lander",
             message: "root",
             update_ref: Some("refs/heads/main"),
             expected_ref_target: None,
@@ -836,6 +915,7 @@ async fn assert_conflict_and_cas_error(
                 b"header\nline-a-conflicting\nmid-1\nmid-2\nmid-3\nline-z\nfooter\n",
             )],
             deltas: vec![("shared.txt", DeltaKind::Modified)],
+            author: "agent:lander",
             message: "conflicting edit",
             update_ref: None,
             expected_ref_target: None,
@@ -851,7 +931,7 @@ async fn assert_conflict_and_cas_error(
                 repo: harness.repo.clone(),
                 changeset: conflicting.changeset.id,
                 target_ref: main_ref.clone(),
-                author: ActorId::parse("agent:conflicter")?,
+                author: ActorId::parse("agent:lander")?,
                 expected_head: None,
             },
         )
@@ -885,7 +965,7 @@ async fn assert_conflict_and_cas_error(
                 base: None,
                 ours: c1_id,
                 theirs: conflicting.changeset.id,
-                author: ActorId::parse("agent:merger")?,
+                author: ActorId::parse("agent:lander")?,
                 message: "merge attempt".to_owned(),
                 target_ref: None,
             },
@@ -909,7 +989,7 @@ async fn assert_conflict_and_cas_error(
                 repo: harness.repo.clone(),
                 changeset: conflicting.changeset.id,
                 target_ref: main_ref.clone(),
-                author: ActorId::parse("agent:conflicter")?,
+                author: ActorId::parse("agent:lander")?,
                 expected_head: Some(root_id),
             },
         )
@@ -1155,6 +1235,7 @@ async fn seed_query_history_graph(
                 ("bin/run.sh", DeltaKind::Added),
                 ("src/lib.rs", DeltaKind::Added),
             ],
+            author: "agent:query-runner",
             message: "initial commit",
             update_ref: Some("refs/heads/main"),
             expected_ref_target: None,
@@ -1179,6 +1260,7 @@ async fn seed_query_history_graph(
                 ("src/lib.rs", DeltaKind::Modified),
                 ("src/mod_a.rs", DeltaKind::Added),
             ],
+            author: "agent:query-runner",
             message: "update lib and add mod_a",
             update_ref: Some("refs/heads/main"),
             expected_ref_target: Some(c0.changeset.id),
@@ -1200,6 +1282,7 @@ async fn seed_query_history_graph(
                 ("docs/guide.md", FileMode::Regular, b"# Guide\n"),
             ],
             deltas: vec![("docs/guide.md", DeltaKind::Added)],
+            author: "agent:query-runner",
             message: "add guide",
             update_ref: None,
             expected_ref_target: None,
@@ -1224,7 +1307,7 @@ async fn merge_rebase_and_all_six_checkout_free_queries_end_to_end() -> TestResu
                 repo: harness.repo.clone(),
                 source: c2_id,
                 onto: c1_id,
-                author: ActorId::parse("agent:rebaser")?,
+                author: ActorId::parse("agent:query-runner")?,
             },
         )
         .await?;
@@ -1248,7 +1331,7 @@ async fn merge_rebase_and_all_six_checkout_free_queries_end_to_end() -> TestResu
                 base: None,
                 ours: c1_id,
                 theirs: c2_id,
-                author: ActorId::parse("agent:merger")?,
+                author: ActorId::parse("agent:query-runner")?,
                 message: "merge docs".to_owned(),
                 target_ref: Some(RefName::parse("refs/heads/main")?),
             },
@@ -1291,6 +1374,7 @@ async fn http1_loopback_and_commit_path_scope() -> TestResult {
             parents: Vec::new(),
             files: &[("crates/a/f.txt", FileMode::Regular, b"base\n")],
             deltas: vec![("crates/a/f.txt", DeltaKind::Added)],
+            author: "agent:full",
             message: "root",
             update_ref: Some("refs/heads/main"),
             expected_ref_target: None,
@@ -1298,7 +1382,7 @@ async fn http1_loopback_and_commit_path_scope() -> TestResult {
     )
     .await?;
 
-    let http1_client = reqwest::Client::builder().http1_only().build()?;
+    let http1_client = reqwest::Client::builder().no_proxy().http1_only().build()?;
     let h1_health = http1_client
         .get(format!("{}/v1/health", harness.server.base_url()))
         .send()
@@ -1313,37 +1397,45 @@ async fn http1_loopback_and_commit_path_scope() -> TestResult {
         BTreeSet::from([Permission::Read, Permission::Write]),
         60_000,
     )?;
-    let snap_a = build_and_persist_snapshot(
-        &*harness.cas,
+    let snap_a = upload_snapshot_via_http(
+        &harness,
+        &full_bearer,
         &[("crates/a/f.txt", FileMode::Regular, b"ours\n")],
     )
     .await?;
+    let req = CommitRequest {
+        repo: harness.repo.clone(),
+        parents: vec![root.changeset.id],
+        tree: snap_a.root,
+        author: ActorId::parse("agent:scoped-committer")?,
+        message: "edit a".to_owned(),
+        deltas: vec![PathDelta {
+            path: CanonicalPath::parse("crates/a/f.txt")?,
+            kind: DeltaKind::Modified,
+        }],
+        update_ref: None,
+        expected_ref_target: None,
+    };
     let (ok_commit_status, commit_a): (_, CommitResponse) = harness
-        .post_json(
-            "/v1/vcs/commit",
-            &scoped_write_bearer,
-            &CommitRequest {
-                repo: harness.repo.clone(),
-                parents: vec![root.changeset.id],
-                tree: snap_a.root,
-                author: ActorId::parse("agent:scoped-committer")?,
-                message: "edit a".to_owned(),
-                deltas: vec![PathDelta {
-                    path: CanonicalPath::parse("crates/a/f.txt")?,
-                    kind: DeltaKind::Modified,
-                }],
-                update_ref: None,
-                expected_ref_target: None,
-            },
-        )
+        .post_json("/v1/vcs/commit", &scoped_write_bearer, &req)
         .await?;
     assert_eq!(ok_commit_status, reqwest::StatusCode::OK);
 
+    let escape_snap = upload_snapshot_via_http(
+        &harness,
+        &full_bearer,
+        &[
+            ("crates/a/f.txt", FileMode::Regular, b"base\n"),
+            ("crates/b/f.txt", FileMode::Regular, b"escape\n"),
+        ],
+    )
+    .await?;
     assert_scoped_commit_rejections(
         &harness,
         &scoped_write_bearer,
         root.changeset.id,
         snap_a.root,
+        escape_snap.root,
     )
     .await?;
 
@@ -1354,23 +1446,21 @@ async fn http1_loopback_and_commit_path_scope() -> TestResult {
             parents: vec![root.changeset.id],
             files: &[("crates/a/f.txt", FileMode::Regular, b"theirs\n")],
             deltas: vec![("crates/a/f.txt", DeltaKind::Modified)],
+            author: "agent:full",
             message: "theirs edit",
             update_ref: None,
             expected_ref_target: None,
         },
     )
     .await?;
+    let rebase_req = RebaseRequest {
+        repo: harness.repo.clone(),
+        source: commit_b.changeset.id,
+        onto: commit_a.changeset.id,
+        author: ActorId::parse("agent:full")?,
+    };
     let (rb_status, rb_resp): (_, MergeResponse) = harness
-        .post_json(
-            "/v1/vcs/rebase",
-            &full_bearer,
-            &RebaseRequest {
-                repo: harness.repo.clone(),
-                source: commit_b.changeset.id,
-                onto: commit_a.changeset.id,
-                author: ActorId::parse("agent:rebaser")?,
-            },
-        )
+        .post_json("/v1/vcs/rebase", &full_bearer, &rebase_req)
         .await?;
     assert_eq!(rb_status, reqwest::StatusCode::OK);
     assert!(matches!(rb_resp, MergeResponse::Conflicts { .. }));
@@ -1383,8 +1473,11 @@ async fn assert_scoped_commit_rejections(
     harness: &TestHarness,
     scoped_write_bearer: &str,
     root_id: ChangesetId,
-    tree_id: TreeId,
+    in_scope_tree_id: TreeId,
+    escape_tree_id: TreeId,
 ) -> Result<(), Box<dyn Error>> {
+    // Even if client spoofs deltas claiming only `crates/a/f.txt` (or empty deltas), server computes
+    // authoritative diff including `crates/b/f.txt` and rejects with 403 PermissionDenied.
     let (outside_status, outside_err): (_, ApiError) = harness
         .post_json(
             "/v1/vcs/commit",
@@ -1392,12 +1485,12 @@ async fn assert_scoped_commit_rejections(
             &CommitRequest {
                 repo: harness.repo.clone(),
                 parents: vec![root_id],
-                tree: tree_id,
+                tree: escape_tree_id,
                 author: ActorId::parse("agent:scoped-committer")?,
-                message: "escape".to_owned(),
+                message: "escape with spoofed deltas".to_owned(),
                 deltas: vec![PathDelta {
-                    path: CanonicalPath::parse("crates/b/f.txt")?,
-                    kind: DeltaKind::Added,
+                    path: CanonicalPath::parse("crates/a/f.txt")?,
+                    kind: DeltaKind::Modified,
                 }],
                 update_ref: None,
                 expected_ref_target: None,
@@ -1407,6 +1500,25 @@ async fn assert_scoped_commit_rejections(
     assert_eq!(outside_status, reqwest::StatusCode::FORBIDDEN);
     assert_eq!(outside_err.code, ApiErrorCode::PermissionDenied);
 
+    let (empty_delta_status, empty_delta_err): (_, ApiError) = harness
+        .post_json(
+            "/v1/vcs/commit",
+            scoped_write_bearer,
+            &CommitRequest {
+                repo: harness.repo.clone(),
+                parents: vec![root_id],
+                tree: escape_tree_id,
+                author: ActorId::parse("agent:scoped-committer")?,
+                message: "escape with empty deltas".to_owned(),
+                deltas: Vec::new(),
+                update_ref: None,
+                expected_ref_target: None,
+            },
+        )
+        .await?;
+    assert_eq!(empty_delta_status, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(empty_delta_err.code, ApiErrorCode::PermissionDenied);
+
     let (ref_denied_status, _): (_, ApiError) = harness
         .post_json(
             "/v1/vcs/commit",
@@ -1414,7 +1526,7 @@ async fn assert_scoped_commit_rejections(
             &CommitRequest {
                 repo: harness.repo.clone(),
                 parents: vec![root_id],
-                tree: tree_id,
+                tree: in_scope_tree_id,
                 author: ActorId::parse("agent:scoped-committer")?,
                 message: "no land perm".to_owned(),
                 deltas: vec![PathDelta {
@@ -1441,6 +1553,7 @@ async fn query_and_cas_tree_hash_mismatch_edge_errors() -> TestResult {
             parents: Vec::new(),
             files: &[("crates/a/f.txt", FileMode::Regular, b"base\n")],
             deltas: vec![("crates/a/f.txt", DeltaKind::Added)],
+            author: "agent:full",
             message: "root",
             update_ref: Some("refs/heads/main"),
             expected_ref_target: None,

@@ -29,10 +29,11 @@ use serde_json::json;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn mint_token(
+fn mint_token_with_perms(
     issuer: &Ed25519Keypair,
     repo: &RepoId,
     subject: &str,
+    permissions: BTreeSet<Permission>,
 ) -> Result<String, Box<dyn Error>> {
     let subj_kp = generate_keypair();
     let now = current_epoch_ms();
@@ -41,15 +42,29 @@ fn mint_token(
         ActorId::parse("authority:ops-test")?,
         ActorId::parse(subject)?,
         subj_kp.public_key(),
-        CapabilityScope::new(
-            repo.clone(),
-            Vec::new(),
-            BTreeSet::from([Permission::Read, Permission::Write, Permission::Land]),
-        ),
+        CapabilityScope::new(repo.clone(), Vec::new(), permissions),
         now,
         now + 300_000,
     )?;
     Ok(encode_bearer_token(&tok)?)
+}
+
+fn mint_token(
+    issuer: &Ed25519Keypair,
+    repo: &RepoId,
+    subject: &str,
+) -> Result<String, Box<dyn Error>> {
+    mint_token_with_perms(
+        issuer,
+        repo,
+        subject,
+        BTreeSet::from([
+            Permission::Read,
+            Permission::Write,
+            Permission::Land,
+            Permission::Worker,
+        ]),
+    )
 }
 
 async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -239,6 +254,63 @@ async fn drive_cas_requests(
     Ok((blob_id, tree_id))
 }
 
+async fn upload_snapshot_for_repo(
+    client: &reqwest::Client,
+    base_url: &str,
+    bearer: &str,
+    snap: &dvalin_core::MerkleTreeSnapshot,
+    files: &[(&str, FileMode, &[u8])],
+) -> Result<(), Box<dyn Error>> {
+    let mut frames = Vec::new();
+    let mut count = 0_u64;
+    for &(_, _, bytes) in files {
+        let blob_id = BlobId::hash_bytes(bytes);
+        let obj_id = ObjectId::Blob(blob_id);
+        frames.push(CasStreamFrame::Header {
+            id: obj_id,
+            uncompressed_size: u64::try_from(bytes.len())?,
+            encoding: ObjectEncoding::Raw,
+        });
+        if !bytes.is_empty() {
+            frames.push(CasStreamFrame::Chunk {
+                id: obj_id,
+                chunk_index: 0,
+                data: bytes.to_vec(),
+            });
+        }
+        frames.push(CasStreamFrame::EndOfObject { id: obj_id });
+        count = count.saturating_add(1);
+    }
+    for (tree_id, tree) in &snap.trees {
+        let tree_bytes = tree.canonical_bytes()?;
+        let obj_id = ObjectId::Tree(*tree_id);
+        frames.push(CasStreamFrame::Header {
+            id: obj_id,
+            uncompressed_size: u64::try_from(tree_bytes.len())?,
+            encoding: ObjectEncoding::Raw,
+        });
+        frames.push(CasStreamFrame::Chunk {
+            id: obj_id,
+            chunk_index: 0,
+            data: tree_bytes,
+        });
+        frames.push(CasStreamFrame::EndOfObject { id: obj_id });
+        count = count.saturating_add(1);
+    }
+    frames.push(CasStreamFrame::Done {
+        object_count: count,
+    });
+    let (status, _): (_, PutBatchResponse) = post_json(
+        client,
+        &format!("{base_url}/v1/cas/put-batch"),
+        bearer,
+        &frames,
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    Ok(())
+}
+
 async fn drive_vcs_commit_and_land(
     client: &reqwest::Client,
     base_url: &str,
@@ -289,6 +361,14 @@ async fn drive_vcs_commit_and_land(
 
     let snap2 =
         build_and_persist_snapshot(cas, &[("hello.txt", FileMode::Regular, b"v2\n")]).await?;
+    upload_snapshot_for_repo(
+        client,
+        base_url,
+        bearer,
+        &snap2,
+        &[("hello.txt", FileMode::Regular, b"v2\n")],
+    )
+    .await?;
     let (c2_status, c2): (_, CommitResponse) = post_json(
         client,
         &format!("{base_url}/v1/vcs/commit"),
@@ -397,9 +477,18 @@ async fn prometheus_metrics_endpoint_tracks_cas_http_and_vcs_counters() -> TestR
         .with_metrics(Arc::clone(&metrics));
 
     let server = ServerHandle::spawn_test_server(None, state).await?;
-    let client = reqwest::Client::builder().http2_prior_knowledge().build()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .build()?;
     let repo = RepoId::parse("dvalin")?;
     let bearer = mint_token(&issuer, &repo, "agent:metrics")?;
+    let read_only_bearer = mint_token_with_perms(
+        &issuer,
+        &repo,
+        "agent:reader",
+        BTreeSet::from([Permission::Read]),
+    )?;
 
     let (_blob_id, tree_id) =
         drive_cas_requests(&client, &server.base_url(), &bearer, &repo).await?;
@@ -420,6 +509,7 @@ async fn prometheus_metrics_endpoint_tracks_cas_http_and_vcs_counters() -> TestR
 
     let metrics_resp = client
         .get(format!("{}/metrics", server.base_url()))
+        .bearer_auth(&bearer)
         .send()
         .await?;
     assert_eq!(metrics_resp.status(), reqwest::StatusCode::OK);
@@ -435,13 +525,27 @@ async fn prometheus_metrics_endpoint_tracks_cas_http_and_vcs_counters() -> TestR
     assert!(body.contains("dvalin_cas_hits_total 3\n"));
     assert!(body.contains("dvalin_cas_misses_total 2\n"));
     assert!(body.contains("dvalin_cas_hit_ratio 0.600000\n"));
-    assert!(body.contains("dvalin_http_requests_total 10\n"));
+    assert!(body.contains("dvalin_http_requests_total 11\n"));
     assert!(body.contains("dvalin_vcs_commits_total 2\n"));
     assert!(body.contains("dvalin_vcs_lands_total 1\n"));
     assert!(body.contains("dvalin_vcs_conflicts_total 2\n"));
     assert!(body.contains("dvalin_workspace_setup_p95_ms 12.500\n"));
     assert!(body.contains("dvalin_ci_prune_ratio 0.750000\n"));
     assert!(body.contains("dvalin_forge_queue_depth 3\n"));
+
+    // Protected `/metrics` must reject unauthenticated callers (`401`) and plain `Read` tokens (`403`).
+    let unauth_metrics = client
+        .get(format!("{}/metrics", server.base_url()))
+        .send()
+        .await?;
+    assert_eq!(unauth_metrics.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let forbidden_metrics = client
+        .get(format!("{}/metrics", server.base_url()))
+        .bearer_auth(&read_only_bearer)
+        .send()
+        .await?;
+    assert_eq!(forbidden_metrics.status(), reqwest::StatusCode::FORBIDDEN);
 
     server.shutdown().await?;
     Ok(())
@@ -699,6 +803,15 @@ async fn online_gc_preserves_refs_wal_leases_and_action_cache_while_reclaiming_s
     let live_report = run_online_gc(&cas, &store, &[], &policy).await?;
     assert!(!live_report.dry_run);
     assert_eq!(live_report.deleted_objects, 3);
+
+    // Partial-repo destructive GC against the global shared CAS must be rejected, while dry-run is allowed.
+    let partial_repos = [RepoId::parse("dvalin-gc")?];
+    let partial_dry = run_online_gc(&cas, &store, &partial_repos, &dry_policy).await?;
+    assert!(partial_dry.dry_run);
+    assert!(matches!(
+        run_online_gc(&cas, &store, &partial_repos, &policy).await,
+        Err(dvalin_server::ServerError::InvalidRequest(_))
+    ));
     assert!(!cas.has_blob(&fx.stale_blob).await?);
     assert!(!cas.has_blob(&fx.orphan_blob).await?);
     assert!(!cas.has_object(&ObjectId::Tree(fx.orphan_tree)).await?);
@@ -811,6 +924,10 @@ async fn dvalind_cli_backup_restore_and_gc_subcommands_execute_cleanly() -> Test
     let reopened =
         SqliteMetadataStore::open(SqliteStoreConfig::new(data_dir.join("meta.db"))).await?;
     assert!(reopened.get_ref(&repo, &main_ref).await?.is_some());
+    let audits = reopened.list_audit_events(None, None, 100).await?;
+    let actions: BTreeSet<&str> = audits.iter().map(|e| e.action.as_str()).collect();
+    assert!(actions.contains("cli.restore"));
+    assert!(actions.contains("cli.gc"));
 
     Ok(())
 }

@@ -495,16 +495,26 @@ pub async fn collect_reachable_roots_for_repos(
 /// `policy.recent_wal_window` changesets directly from the `SQLite` `changesets` WAL table in
 /// addition to ref history, active workspace leases, and Action Cache index pins.
 ///
+/// Destructive sweeps (`!policy.dry_run`) against the shared global `CAS` require scanning all
+/// repositories (`repos.is_empty()`).
+///
 /// # Errors
 ///
-/// Propagates metadata query, Action Cache scan, or `CAS` garbage collection errors as
-/// [`ServerError`].
+/// Returns [`ServerError::InvalidRequest`] if a destructive (`!policy.dry_run`) sweep is invoked
+/// with a non-empty `repos` subset, or propagates metadata query, Action Cache scan, or `CAS`
+/// garbage collection errors as [`ServerError`].
 pub async fn run_online_gc(
     cas: &LocalNvmeCas,
     store: &SqliteMetadataStore,
     repos: &[RepoId],
     policy: &GcPolicyConfig,
 ) -> Result<GcReport, ServerError> {
+    if !policy.dry_run && !repos.is_empty() {
+        return Err(ServerError::InvalidRequest(
+            "destructive online GC against the global shared CAS cannot target a partial `repos` subset; pass empty `repos` (or set `dry_run = true`)"
+                .to_owned(),
+        ));
+    }
     let target_repos = if repos.is_empty() {
         store.list_repos().await?
     } else {

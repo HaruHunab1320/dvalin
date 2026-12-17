@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use axum::Json;
 use axum::extract::{Path, State};
 use dvalin_core::{
-    CanonicalPath, CasStore, ChangesetId, DvalinError, EntryKind, MetadataStore, Permission,
-    RefRecord, RepoId, StoredChangeset, Tree, TreeId, affected_subtrees, diff_trees,
+    CanonicalPath, CasStore, ChangesetId, DvalinError, EntryKind, MAX_MERKLE_WALK_DEPTH,
+    MAX_MERKLE_WALK_ENTRIES, MAX_MERKLE_WALK_NODES, MetadataStore, Permission, RefRecord, RepoId,
+    StoredChangeset, Tree, TreeId, affected_subtrees, diff_trees,
 };
 use dvalin_proto::v1::{
     AffectedPathsRequest, AffectedPathsResponse, AffectedSubtree, BlamePathRequest,
@@ -21,6 +22,15 @@ use crate::audit::record_audit_event;
 use crate::error::{ApiJson, ServerError};
 use crate::transport::{ServerState, VerifiedToken};
 use crate::vcs::{commit, land, load_differing_trees_from_cas, merge, rebase};
+
+/// Maximum bytes returned in a single `read_file` response (`16 MiB`).
+pub const MAX_READ_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum changeset count returned by `log_history` (`1_000`).
+pub const MAX_LOG_LIMIT: usize = 1_000;
+
+/// Maximum attribution entries returned by `blame_path` (`500`).
+pub const MAX_BLAME_LIMIT: usize = 500;
 
 async fn require_changeset(
     store: &dyn MetadataStore,
@@ -40,12 +50,19 @@ async fn resolve_directory_tree(
     cas: &dyn CasStore,
     root: TreeId,
     directory: Option<&CanonicalPath>,
-) -> Result<(TreeId, Tree), ServerError> {
+) -> Result<(TreeId, Tree, usize), ServerError> {
     let mut current_id = root;
     let mut current_tree = cas.get_tree(&current_id).await?;
+    let mut depth = 0_usize;
 
     if let Some(dir) = directory {
         for segment in dir.segments() {
+            depth = depth.saturating_add(1);
+            if depth > MAX_MERKLE_WALK_DEPTH {
+                return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                    "directory depth {depth} exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})"
+                ))));
+            }
             let entry = current_tree
                 .get(segment)
                 .ok_or_else(|| ServerError::NotFound {
@@ -66,7 +83,7 @@ async fn resolve_directory_tree(
         }
     }
 
-    Ok((current_id, current_tree))
+    Ok((current_id, current_tree, depth))
 }
 
 async fn lookup_leaf_entry(
@@ -80,6 +97,12 @@ async fn lookup_leaf_entry(
             "path must contain at least one segment".to_owned(),
         ));
     };
+    if dir_segments.len() > MAX_MERKLE_WALK_DEPTH {
+        return Err(ServerError::from(DvalinError::InvalidTree(format!(
+            "path depth {} exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})",
+            dir_segments.len()
+        ))));
+    }
 
     let mut current_tree = cas.get_tree(&root).await?;
     for &segment in dir_segments {
@@ -216,14 +239,14 @@ pub async fn read_file(
         None => 0,
     };
     let remaining = &raw[start..];
-    let (data, truncated) = match req.limit_bytes {
-        Some(limit) => {
-            let max_take = usize::try_from(limit).unwrap_or(usize::MAX);
-            let take = remaining.len().min(max_take);
-            (remaining[..take].to_vec(), remaining.len() > max_take)
-        }
-        None => (remaining.to_vec(), false),
-    };
+    let max_take = req.limit_bytes.map_or(MAX_READ_FILE_BYTES, |limit| {
+        usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .min(MAX_READ_FILE_BYTES)
+    });
+    let take = remaining.len().min(max_take);
+    let data = remaining[..take].to_vec();
+    let truncated = remaining.len() > take;
 
     record_audit_event(
         &*state.store,
@@ -254,11 +277,13 @@ async fn collect_recursive_tree_entries(
     root_id: TreeId,
     root_dir: Option<&CanonicalPath>,
     root_tree: Tree,
+    initial_depth: usize,
 ) -> Result<Vec<TreeListingItem>, ServerError> {
     enum TreeWalkStep {
         Enter {
             id: TreeId,
             prefix: Option<CanonicalPath>,
+            depth: usize,
         },
         Exit {
             id: TreeId,
@@ -269,9 +294,11 @@ async fn collect_recursive_tree_entries(
     let mut cached_trees = std::collections::BTreeMap::new();
     cached_trees.insert(root_id, root_tree);
     let mut active_trees = BTreeSet::new();
+    let mut nodes_visited = 0_usize;
     let mut stack = vec![TreeWalkStep::Enter {
         id: root_id,
         prefix: root_dir.cloned(),
+        depth: initial_depth,
     }];
 
     while let Some(step) = stack.pop() {
@@ -279,7 +306,18 @@ async fn collect_recursive_tree_entries(
             TreeWalkStep::Exit { id } => {
                 active_trees.remove(&id);
             }
-            TreeWalkStep::Enter { id, prefix } => {
+            TreeWalkStep::Enter { id, prefix, depth } => {
+                if depth > MAX_MERKLE_WALK_DEPTH {
+                    return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                        "Merkle tree walk depth {depth} exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})"
+                    ))));
+                }
+                nodes_visited = nodes_visited.saturating_add(1);
+                if nodes_visited > MAX_MERKLE_WALK_NODES {
+                    return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                        "Merkle tree walk exceeded MAX_MERKLE_WALK_NODES ({MAX_MERKLE_WALK_NODES})"
+                    ))));
+                }
                 if !active_trees.insert(id) {
                     return Err(ServerError::from(DvalinError::InvalidTree(format!(
                         "cycle detected in Merkle tree at `{id}`"
@@ -295,6 +333,11 @@ async fn collect_recursive_tree_entries(
 
                 let mut child_steps = Vec::new();
                 for entry in loaded.entries() {
+                    if entries.len() >= MAX_MERKLE_WALK_ENTRIES {
+                        return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                            "Merkle tree walk exceeded MAX_MERKLE_WALK_ENTRIES ({MAX_MERKLE_WALK_ENTRIES})"
+                        ))));
+                    }
                     let item_path = match &prefix {
                         None => CanonicalPath::parse(&entry.name)?,
                         Some(dir) => dir.join_segment(&entry.name)?,
@@ -308,6 +351,7 @@ async fn collect_recursive_tree_entries(
                         child_steps.push(TreeWalkStep::Enter {
                             id: child_id,
                             prefix: Some(item_path),
+                            depth: depth.saturating_add(1),
                         });
                     }
                 }
@@ -327,7 +371,7 @@ async fn collect_recursive_tree_entries(
 ///
 /// Enforces `Permission::Read` on `req.directory`, returning [`ServerError::NotFound`] if the
 /// changeset or directory does not exist, or [`ServerError::InvalidRequest`] if the target is a
-/// file rather than a directory.
+/// file rather than a directory or exceeds `MAX_MERKLE_WALK_*` bounds.
 pub async fn list_tree(
     state: &ServerState,
     token: &SignedCapabilityToken,
@@ -344,14 +388,25 @@ pub async fn list_tree(
         .await?;
 
     let cs = require_changeset(&*state.store, &req.repo, &req.changeset).await?;
-    let (tree_id, root_dir_tree) =
+    let (tree_id, root_dir_tree, initial_depth) =
         resolve_directory_tree(&*state.cas, cs.changeset.tree, req.directory.as_ref()).await?;
 
     let mut entries = if req.recursive {
-        collect_recursive_tree_entries(&*state.cas, tree_id, req.directory.as_ref(), root_dir_tree)
-            .await?
+        collect_recursive_tree_entries(
+            &*state.cas,
+            tree_id,
+            req.directory.as_ref(),
+            root_dir_tree,
+            initial_depth,
+        )
+        .await?
     } else {
-        let mut items = Vec::new();
+        if root_dir_tree.len() > MAX_MERKLE_WALK_ENTRIES {
+            return Err(ServerError::from(DvalinError::InvalidTree(format!(
+                "directory listing exceeds MAX_MERKLE_WALK_ENTRIES ({MAX_MERKLE_WALK_ENTRIES})"
+            ))));
+        }
+        let mut items = Vec::with_capacity(root_dir_tree.len());
         for entry in root_dir_tree.entries() {
             let path = match &req.directory {
                 None => CanonicalPath::parse(&entry.name)?,
@@ -471,10 +526,8 @@ pub async fn log_history(
         )
         .await?;
 
-    let changesets = state
-        .store
-        .log_history(&req.repo, &req.head, req.limit)
-        .await?;
+    let limit = req.limit.min(MAX_LOG_LIMIT);
+    let changesets = state.store.log_history(&req.repo, &req.head, limit).await?;
 
     record_audit_event(
         &*state.store,
@@ -483,7 +536,7 @@ pub async fn log_history(
         "query.history",
         json!({
             "head": req.head,
-            "limit": req.limit,
+            "limit": limit,
             "count": changesets.len(),
         }),
     )
@@ -514,9 +567,10 @@ pub async fn blame_path(
         .await?;
 
     let _ = require_changeset(&*state.store, &req.repo, &req.head).await?;
+    let limit = req.limit.min(MAX_BLAME_LIMIT);
     let entries = state
         .store
-        .blame_path(&req.repo, &req.head, &req.path, req.limit)
+        .blame_path(&req.repo, &req.head, &req.path, limit)
         .await?;
 
     record_audit_event(
@@ -527,7 +581,7 @@ pub async fn blame_path(
         json!({
             "head": req.head,
             "path": req.path,
-            "limit": req.limit,
+            "limit": limit,
             "count": entries.len(),
         }),
     )
