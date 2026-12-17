@@ -1,5 +1,6 @@
 //! `Ed25519` keypair management, capability token signing, and `.dvalin/config.json` persistence.
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ struct KeypairFile {
 }
 
 /// Local workspace configuration persisted at `.dvalin/config.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
     /// Base URL of the remote `dvalind` control-plane server.
     #[serde(default)]
@@ -71,6 +72,25 @@ pub struct WorkspaceConfig {
     pub cas_dir: PathBuf,
     /// Local projection cache root directory.
     pub cache_dir: PathBuf,
+}
+
+impl fmt::Debug for WorkspaceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceConfig")
+            .field("server_url", &self.server_url)
+            .field("repo", &self.repo)
+            .field("actor", &self.actor)
+            .field("branch", &self.branch)
+            .field("workspace_id", &self.workspace_id)
+            .field("base_changeset", &self.base_changeset)
+            .field("root_tree", &self.root_tree)
+            .field("sparse_prefixes", &self.sparse_prefixes)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("cas_dir", &self.cas_dir)
+            .field("cache_dir", &self.cache_dir)
+            .finish()
+    }
 }
 
 impl WorkspaceConfig {
@@ -113,7 +133,8 @@ impl WorkspaceConfig {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// Atomically persists this [`WorkspaceConfig`] as pretty `JSON` to `path`.
+    /// Atomically persists this [`WorkspaceConfig`] as pretty `JSON` to `path` with restricted
+    /// (`0o600` on Unix) permissions.
     ///
     /// # Errors
     ///
@@ -122,7 +143,7 @@ impl WorkspaceConfig {
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut encoded = serde_json::to_vec_pretty(self)?;
         encoded.push(b'\n');
-        write_atomic_file(path, &encoded, false)
+        write_atomic_file(path, &encoded, true)
     }
 }
 
@@ -403,7 +424,7 @@ fn write_atomic_file(path: &Path, data: &[u8], secret_permissions: bool) -> Resu
         #[cfg(unix)]
         if secret_permissions {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|err| CliError::io_path(&tmp_path, err))?;
         }
 
@@ -411,6 +432,7 @@ fn write_atomic_file(path: &Path, data: &[u8], secret_permissions: bool) -> Resu
         let _ = secret_permissions;
 
         fs::rename(&tmp_path, path).map_err(|err| CliError::io_path(path, err))?;
+        sync_parent_dir_best_effort(path)?;
         Ok(())
     })();
 
@@ -418,6 +440,27 @@ fn write_atomic_file(path: &Path, data: &[u8], secret_permissions: bool) -> Resu
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+fn sync_parent_dir_best_effort(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match fs::File::open(parent) {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
+                Err(err) => return Err(CliError::io_path(parent, err)),
+            },
+            Err(err) if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
+            Err(err) => return Err(CliError::io_path(parent, err)),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -483,10 +526,18 @@ mod tests {
         cfg.branch = Some(RefName::parse("refs/heads/main")?);
         cfg.workspace_id = Some(WorkspaceId::parse("ws-1")?);
         cfg.sparse_prefixes = vec![CanonicalPath::parse("crates/dvalin-cli")?];
+        cfg.token = Some("super-secret-bearer".to_owned());
         cfg.save(&cfg_path)?;
 
         let loaded = WorkspaceConfig::load(&cfg_path)?;
         assert_eq!(loaded, cfg);
+        assert!(!format!("{loaded:?}").contains("super-secret-bearer"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(
             find_workspace_root(dir.path()),
             Some(dir.path().to_path_buf())

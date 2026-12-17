@@ -1,14 +1,17 @@
 //! Typed `HTTP/2` + `rustls` client for the `dvalind` `v1` API.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use dvalin_cas::{DEFAULT_CHUNK_SIZE, LocalNvmeCas};
 use dvalin_core::{
-    CasStore, ChangesetId, DvalinError, ObjectId, RefRecord, RepoId, StoredChangeset, Tree, TreeId,
+    BlobId, CasStore, ChangesetId, DvalinError, ObjectId, RefRecord, RepoId, StoredChangeset, Tree,
+    TreeId,
 };
 use dvalin_proto::v1::{
     AffectedPathsRequest, AffectedPathsResponse, ApiError, BlamePathRequest, BlamePathResponse,
@@ -24,8 +27,15 @@ use crate::error::{CliError, Result, http_status_to_api_error_code};
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default payload byte budget (`16 MiB`) per `POST /v1/cas/put-batch` request chunk.
+pub const MAX_PUT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum `CasStreamFrame` entries permitted in a single `POST /v1/cas/put-batch` request chunk.
+pub const MAX_PUT_BATCH_FRAMES: usize = 1024;
+/// Conservative JSON body ceiling (`48 MiB`) to avoid exceeding the server's `64 MiB` request cap.
+const MAX_PUT_BATCH_JSON_BYTES: usize = 48 * 1024 * 1024;
+
 /// Configuration options for constructing a [`DvalinClient`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DvalinClientConfig {
     /// Base URL of the `dvalind` server (e.g., `https://127.0.0.1:8443`).
     pub base_url: String,
@@ -35,6 +45,17 @@ pub struct DvalinClientConfig {
     pub ca_cert_path: Option<PathBuf>,
     /// Request timeout duration.
     pub timeout: Duration,
+}
+
+impl fmt::Debug for DvalinClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DvalinClientConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl DvalinClientConfig {
@@ -65,15 +86,28 @@ impl DvalinClientConfig {
 }
 
 /// Asynchronous `v1` protocol client wrapping [`reqwest::Client`] with pure-Rust `rustls`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DvalinClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
 }
 
+impl fmt::Debug for DvalinClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DvalinClient")
+            .field("http", &self.http)
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 impl DvalinClient {
     /// Builds a new [`DvalinClient`] from `config`, loading optional custom `PEM` CA certificates.
+    ///
+    /// Automatically bypasses system/environment HTTP proxies (`.no_proxy()`) when `base_url`
+    /// targets a loopback host (`localhost`, `127.0.0.1`, `::1`, `[::1]`).
     ///
     /// # Errors
     ///
@@ -82,18 +116,14 @@ impl DvalinClient {
     /// [`CliError::Http`] if TLS/client construction fails.
     pub fn new(config: DvalinClientConfig) -> Result<Self> {
         let base_url = config.base_url.trim().trim_end_matches('/').to_owned();
-        if base_url.is_empty()
-            || (!base_url.starts_with("http://") && !base_url.starts_with("https://"))
-        {
-            return Err(CliError::InvalidInput(format!(
-                "invalid server URL `{}` (expected http:// or https://)",
-                config.base_url
-            )));
-        }
+        let is_loopback = is_loopback_base_url(&base_url)?;
 
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(config.timeout);
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
 
         if let Some(ca_path) = &config.ca_cert_path {
             let pem_bytes = match fs::read(ca_path) {
@@ -162,13 +192,72 @@ impl DvalinClient {
         self.post_json("/v1/cas/has-many", req).await
     }
 
-    /// Uploads chunked CAS object frames (`POST /v1/cas/put-batch`).
+    /// Uploads chunked CAS object frames (`POST /v1/cas/put-batch`), splitting complete object
+    /// streams into bounded sub-batches respecting [`MAX_PUT_BATCH_FRAMES`] and
+    /// [`MAX_PUT_BATCH_BYTES`] while keeping individual objects exceeding [`MAX_PUT_BATCH_BYTES`]
+    /// in their own request up to the server limit.
     ///
     /// # Errors
     ///
     /// Translates HTTP `ApiError` responses or transport/JSON failures into [`CliError`].
     pub async fn put_batch(&self, frames: &[CasStreamFrame]) -> Result<PutBatchResponse> {
-        self.post_json("/v1/cas/put-batch", frames).await
+        let Some(groups) = split_complete_object_groups(frames) else {
+            return self.post_json("/v1/cas/put-batch", frames).await;
+        };
+        if groups.is_empty() {
+            return self.post_json("/v1/cas/put-batch", frames).await;
+        }
+
+        let mut combined = PutBatchResponse {
+            stored: Vec::new(),
+            deduplicated: Vec::new(),
+            bytes_received: 0,
+        };
+        let mut batch: Vec<CasStreamFrame> = Vec::new();
+        let mut batch_objects: u64 = 0;
+        let mut batch_payload_bytes: usize = 0;
+        let mut batch_json_bytes: usize = 2;
+
+        for group in groups {
+            let exceeds_frames = batch
+                .len()
+                .saturating_add(group.frames.len())
+                .saturating_add(1)
+                > MAX_PUT_BATCH_FRAMES;
+            let exceeds_payload =
+                batch_payload_bytes.saturating_add(group.payload_bytes) > MAX_PUT_BATCH_BYTES;
+            let exceeds_json = batch_json_bytes
+                .saturating_add(group.json_bytes)
+                .saturating_add(64)
+                > MAX_PUT_BATCH_JSON_BYTES;
+
+            if !batch.is_empty() && (exceeds_frames || exceeds_payload || exceeds_json) {
+                batch.push(CasStreamFrame::Done {
+                    object_count: batch_objects,
+                });
+                let resp: PutBatchResponse = self.post_json("/v1/cas/put-batch", &batch).await?;
+                merge_put_batch_response(&mut combined, resp);
+                batch.clear();
+                batch_objects = 0;
+                batch_payload_bytes = 0;
+                batch_json_bytes = 2;
+            }
+
+            batch.extend_from_slice(group.frames);
+            batch_objects = batch_objects.saturating_add(1);
+            batch_payload_bytes = batch_payload_bytes.saturating_add(group.payload_bytes);
+            batch_json_bytes = batch_json_bytes.saturating_add(group.json_bytes);
+        }
+
+        if !batch.is_empty() {
+            batch.push(CasStreamFrame::Done {
+                object_count: batch_objects,
+            });
+            let resp: PutBatchResponse = self.post_json("/v1/cas/put-batch", &batch).await?;
+            merge_put_batch_response(&mut combined, resp);
+        }
+
+        Ok(combined)
     }
 
     /// Downloads chunked CAS object frames (`POST /v1/cas/get-batch`).
@@ -189,18 +278,36 @@ impl DvalinClient {
         self.get_json(&format!("/v1/refs/{repo}")).await
     }
 
-    /// Fetches a persisted changeset (`GET /v1/changesets/{repo}/{changeset_id}`).
+    /// Fetches a persisted changeset (`GET /v1/changesets/{repo}/{changeset_id}`) and verifies
+    /// its canonical `ChangesetId` digest and repository identity.
     ///
     /// # Errors
     ///
-    /// Translates HTTP `ApiError` responses or transport/JSON failures into [`CliError`].
+    /// Returns [`CliError::Core`] (`HashMismatch`) if the server's changeset digest or ID does
+    /// not match, [`CliError::InvalidInput`] if the repository mismatches, or translates HTTP
+    /// `ApiError` responses / transport / JSON failures into [`CliError`].
     pub async fn get_changeset(
         &self,
         repo: &RepoId,
         changeset_id: &ChangesetId,
     ) -> Result<StoredChangeset> {
-        self.get_json(&format!("/v1/changesets/{repo}/{changeset_id}"))
-            .await
+        let stored: StoredChangeset = self
+            .get_json(&format!("/v1/changesets/{repo}/{changeset_id}"))
+            .await?;
+        if &stored.changeset.id != changeset_id {
+            return Err(CliError::Core(DvalinError::HashMismatch {
+                expected: changeset_id.to_hex(),
+                actual: stored.changeset.id.to_hex(),
+            }));
+        }
+        if &stored.changeset.repo != repo {
+            return Err(CliError::InvalidInput(format!(
+                "changeset `{changeset_id}` belongs to repository `{}`, expected `{repo}`",
+                stored.changeset.repo
+            )));
+        }
+        stored.changeset.verify_id()?;
+        Ok(stored)
     }
 
     /// Submits a new changeset commit (`POST /v1/vcs/commit`).
@@ -352,6 +459,132 @@ impl DvalinClient {
     }
 }
 
+fn is_loopback_base_url(base_url: &str) -> Result<bool> {
+    if base_url.is_empty()
+        || (!base_url.starts_with("http://") && !base_url.starts_with("https://"))
+    {
+        return Err(CliError::InvalidInput(format!(
+            "invalid server URL `{base_url}` (expected http:// or https://)"
+        )));
+    }
+    let parsed = reqwest::Url::parse(base_url).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "invalid server URL `{base_url}` (expected http:// or https://): {err}"
+        ))
+    })?;
+    let Some(host) = parsed.host_str() else {
+        return Err(CliError::InvalidInput(format!(
+            "invalid server URL `{base_url}` (missing host)"
+        )));
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed == "127.0.0.1"
+        || unbracketed == "::1"
+    {
+        return Ok(true);
+    }
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(ip.is_loopback());
+    }
+    Ok(false)
+}
+
+struct ObjectFrameGroup<'a> {
+    frames: &'a [CasStreamFrame],
+    payload_bytes: usize,
+    json_bytes: usize,
+}
+
+fn split_complete_object_groups(frames: &[CasStreamFrame]) -> Option<Vec<ObjectFrameGroup<'_>>> {
+    if frames.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut groups = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut current_id: Option<ObjectId> = None;
+    let mut payload_bytes: usize = 0;
+    let mut json_bytes: usize = 0;
+    let mut saw_done = false;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        if saw_done {
+            return None;
+        }
+        match frame {
+            CasStreamFrame::Header { id, .. } => {
+                if start.is_some() {
+                    return None;
+                }
+                start = Some(idx);
+                current_id = Some(*id);
+                payload_bytes = 0;
+                json_bytes = estimate_frame_json_bytes(frame);
+            }
+            CasStreamFrame::Chunk { id, data, .. } => {
+                if current_id != Some(*id) {
+                    return None;
+                }
+                payload_bytes = payload_bytes.saturating_add(data.len());
+                json_bytes = json_bytes.saturating_add(estimate_frame_json_bytes(frame));
+            }
+            CasStreamFrame::EndOfObject { id } => {
+                let group_start = start.take()?;
+                if current_id.take() != Some(*id) {
+                    return None;
+                }
+                json_bytes = json_bytes.saturating_add(estimate_frame_json_bytes(frame));
+                groups.push(ObjectFrameGroup {
+                    frames: &frames[group_start..=idx],
+                    payload_bytes,
+                    json_bytes,
+                });
+            }
+            CasStreamFrame::Done { object_count } => {
+                if start.is_some() || u64::try_from(groups.len()).ok() != Some(*object_count) {
+                    return None;
+                }
+                saw_done = true;
+            }
+        }
+    }
+
+    if start.is_some() || !saw_done {
+        return None;
+    }
+    Some(groups)
+}
+
+fn estimate_frame_json_bytes(frame: &CasStreamFrame) -> usize {
+    match frame {
+        CasStreamFrame::Chunk { data, .. } => {
+            let encoded_data: usize = data
+                .iter()
+                .map(|&b| {
+                    if b >= 100 {
+                        4
+                    } else if b >= 10 {
+                        3
+                    } else {
+                        2
+                    }
+                })
+                .sum();
+            encoded_data.saturating_add(192)
+        }
+        CasStreamFrame::Header { .. }
+        | CasStreamFrame::EndOfObject { .. }
+        | CasStreamFrame::Done { .. } => 200,
+    }
+}
+
+fn merge_put_batch_response(target: &mut PutBatchResponse, next: PutBatchResponse) {
+    target.stored.extend(next.stored);
+    target.deduplicated.extend(next.deduplicated);
+    target.bytes_received = target.bytes_received.saturating_add(next.bytes_received);
+}
+
 async fn extract_ok_bytes(resp: reqwest::Response) -> Result<Vec<u8>> {
     let status = resp.status();
     let bytes = resp.bytes().await?;
@@ -420,6 +653,11 @@ struct StreamDecodeState {
 
 impl StreamDecodeState {
     async fn step(&mut self, frame: &CasStreamFrame, cas: &LocalNvmeCas) -> Result<()> {
+        if self.saw_done {
+            return Err(CliError::InvalidInput(
+                "unexpected CAS stream frame after Done".to_owned(),
+            ));
+        }
         match frame {
             CasStreamFrame::Header {
                 id,
@@ -542,13 +780,14 @@ async fn persist_decoded_object(active: ActiveStreamObject, cas: &LocalNvmeCas) 
             }
             match active.id {
                 ObjectId::Blob(expected_blob) => {
-                    let stored = cas.put_blob(&active.bytes).await?;
-                    if stored != expected_blob {
+                    let actual_id = BlobId::hash_bytes(&active.bytes);
+                    if actual_id != expected_blob {
                         return Err(CliError::Core(DvalinError::HashMismatch {
                             expected: expected_blob.to_hex(),
-                            actual: stored.to_hex(),
+                            actual: actual_id.to_hex(),
                         }));
                     }
+                    let _ = cas.put_blob(&active.bytes).await?;
                 }
                 ObjectId::Tree(expected_tree) => {
                     let actual_id = TreeId::hash_canonical(&active.bytes);
@@ -692,6 +931,11 @@ mod tests {
             )
             .is_err()
         );
+
+        assert!(is_loopback_base_url("http://127.0.0.1:8080")?);
+        assert!(is_loopback_base_url("https://localhost:8443")?);
+        assert!(is_loopback_base_url("http://[::1]:9000")?);
+        assert!(!is_loopback_base_url("https://dvalin.example.com:8443")?);
         Ok(())
     }
 }

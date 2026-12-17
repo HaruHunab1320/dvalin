@@ -158,10 +158,12 @@ async fn dry_run_and_live_gc_reclaim_only_aged_unreachable_objects() -> TestResu
     assert_eq!(dry_report.deleted_objects, 2);
     assert_eq!(dry_report.skipped_recent_objects, 1);
     assert!(dry_report.reclaimed_bytes > 0);
-    assert!(cas.has_blob(&seeded.stale_blob).await?);
+    // Check shard presence on disk directly without probing `has_blob`/`has_object`,
+    // which refreshes shard mtimes to prevent online-GC ABA races.
+    assert!(cas.shard_path(&ObjectId::Blob(seeded.stale_blob)).is_file());
     assert!(
-        cas.has_object(&ObjectId::Tree(seeded.stale_tree_id))
-            .await?
+        cas.shard_path(&ObjectId::Tree(seeded.stale_tree_id))
+            .is_file()
     );
 
     // Live run deletes aged unreachable objects and clears hot cache.
@@ -328,5 +330,76 @@ async fn missing_reachable_tree_returns_not_found_without_sweeping() -> TestResu
         .ok_or("expected NotFound when reachable root tree is missing")?;
     assert!(matches!(err, dvalin_cas::CasError::NotFound { .. }));
     assert!(cas.has_blob(&blob).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn aged_blobs_touched_via_has_many_or_put_reuse_survive_gc_grace_window() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let cas = LocalNvmeCas::new(LocalCasConfig::new(dir.path()))?;
+
+    let payload_has_many = b"aged-blob-touched-by-has-many";
+    let payload_has_obj = b"aged-blob-touched-by-has-object";
+    let payload_put_reuse = b"aged-blob-reused-by-put-blob";
+    let payload_compressed_reuse = b"aged-blob-reused-by-put-compressed";
+    let payload_untouched = b"aged-blob-never-touched-should-sweep";
+
+    let id_has_many = cas.put_blob(payload_has_many).await?;
+    let id_has_obj = cas.put_blob(payload_has_obj).await?;
+    let id_put_reuse = cas.put_blob(payload_put_reuse).await?;
+    let id_compressed_reuse = cas.put_blob(payload_compressed_reuse).await?;
+    let id_untouched = cas.put_blob(payload_untouched).await?;
+
+    let compressed_reuse_bytes = cas
+        .get_compressed_object(&ObjectId::Blob(id_compressed_reuse))
+        .await?;
+
+    // Backdate every unreferenced shard beyond min_age (1 hour).
+    let two_hours = Duration::from_secs(7200);
+    for id in [
+        id_has_many,
+        id_has_obj,
+        id_put_reuse,
+        id_compressed_reuse,
+        id_untouched,
+    ] {
+        backdate_shard(&cas, &ObjectId::Blob(id), two_hours)?;
+    }
+
+    // Touch four of the aged blobs through dedup probes and puts (simulating pre-commit reuse).
+    let presence = cas
+        .has_many(&[
+            ObjectId::Blob(id_has_many),
+            ObjectId::Blob(BlobId::hash_bytes(b"nonexistent-probe")),
+        ])
+        .await?;
+    assert_eq!(presence, vec![true, false]);
+    assert!(cas.has_object(&ObjectId::Blob(id_has_obj)).await?);
+    assert_eq!(cas.put_blob(payload_put_reuse).await?, id_put_reuse);
+    cas.put_compressed_object(
+        &ObjectId::Blob(id_compressed_reuse),
+        &compressed_reuse_bytes,
+    )
+    .await?;
+
+    // Online GC with 1-hour grace window sweeps ONLY the untouched aged blob.
+    let report = collect_garbage(
+        &cas,
+        &GcRoots::new(),
+        &GcConfig::new(Duration::from_secs(3600), false),
+    )
+    .await?;
+    assert_eq!(report.scanned_objects, 5);
+    assert_eq!(report.deleted_objects, 1);
+    assert_eq!(report.skipped_recent_objects, 4);
+
+    assert!(!cas.has_blob(&id_untouched).await?);
+    assert_eq!(cas.get_blob(&id_has_many).await?, payload_has_many);
+    assert_eq!(cas.get_blob(&id_has_obj).await?, payload_has_obj);
+    assert_eq!(cas.get_blob(&id_put_reuse).await?, payload_put_reuse);
+    assert_eq!(
+        cas.get_blob(&id_compressed_reuse).await?,
+        payload_compressed_reuse
+    );
     Ok(())
 }

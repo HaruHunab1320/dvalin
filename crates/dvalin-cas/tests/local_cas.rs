@@ -392,3 +392,69 @@ fn proptest_zstd_roundtrip_and_blake3_integrity() -> TestResult {
     )?;
     Ok(())
 }
+
+#[tokio::test]
+async fn zstd_decompression_bomb_exceeding_max_decompressed_bytes_is_rejected() -> TestResult {
+    const MAX_BYTES: usize = 32 * 1024;
+
+    let dir = tempfile::tempdir()?;
+    let mut cfg = LocalCasConfig::new(dir.path());
+    cfg.max_decompressed_bytes = MAX_BYTES;
+    let cas = LocalNvmeCas::new(cfg)?;
+
+    // Exact boundary succeeds cleanly on both ingestion and disk read-back.
+    let exact_payload = vec![0xA5u8; MAX_BYTES];
+    let exact_id = BlobId::hash_bytes(&exact_payload);
+    let exact_zst = zstd::encode_all(exact_payload.as_slice(), 3)?;
+    cas.put_compressed_object(&ObjectId::Blob(exact_id), &exact_zst)
+        .await?;
+    cas.clear_cache();
+    assert_eq!(cas.get_blob(&exact_id).await?, exact_payload);
+
+    // Crafted highly-compressible zstd bomb (4 MiB zeros -> tiny compressed frame) aborts cleanly.
+    let bomb_payload = vec![0u8; 4 * 1024 * 1024];
+    let bomb_id = BlobId::hash_bytes(&bomb_payload);
+    let bomb_zst = zstd::encode_all(bomb_payload.as_slice(), 3)?;
+    assert!(bomb_zst.len() < 4096);
+
+    let put_err = cas
+        .put_compressed_object(&ObjectId::Blob(bomb_id), &bomb_zst)
+        .await
+        .err()
+        .ok_or("expected Decompression error on zstd bomb ingestion")?;
+    assert!(
+        matches!(put_err, CasError::Decompression(_)),
+        "expected CasError::Decompression, got {put_err:?}"
+    );
+    assert!(!cas.has_blob(&bomb_id).await?);
+
+    // Just-over-limit payload (+1 byte) also rejected cleanly on put_compressed_object and get_blob.
+    let over_payload = vec![0x5Au8; MAX_BYTES + 1];
+    let over_id = BlobId::hash_bytes(&over_payload);
+    let over_zst = zstd::encode_all(over_payload.as_slice(), 3)?;
+    let over_err = cas
+        .put_compressed_object(&ObjectId::Blob(over_id), &over_zst)
+        .await
+        .err()
+        .ok_or("expected Decompression error at MAX_BYTES + 1")?;
+    assert!(matches!(over_err, CasError::Decompression(_)));
+
+    // Simulate a pre-existing bomb shard on disk; get_blob must abort cleanly without OOM.
+    let bomb_path = cas.shard_path(&ObjectId::Blob(bomb_id));
+    if let Some(parent) = bomb_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&bomb_path, &bomb_zst)?;
+    cas.clear_cache();
+
+    let read_err = cas
+        .get_blob(&bomb_id)
+        .await
+        .err()
+        .ok_or("expected error reading zstd bomb from disk")?;
+    assert!(
+        matches!(read_err, DvalinError::Storage(ref msg) if msg.contains("decompression") || msg.contains("max_decompressed_bytes")),
+        "expected DvalinError::Storage decompression failure, got {read_err:?}"
+    );
+    Ok(())
+}

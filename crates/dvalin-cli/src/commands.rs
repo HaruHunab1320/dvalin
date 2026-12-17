@@ -5,16 +5,17 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
 use dvalin_core::{
     ActorId, CanonicalPath, CapabilityScope, CasStore, Changeset, ChangesetId, DeltaKind,
-    DirtyEntry, DirtyEntryKind, EntryKind, FileMode, LeafEntry, LeafKind, MaterializeRequest,
-    ObjectId, PathDelta, Permission, RefName, RepoId, StoredChangeset, Tree, TreeId, WalSeq,
-    WorkspaceBackendKind, WorkspaceHandle, WorkspaceId, WorkspaceProvider, WorkspaceStatus,
-    build_merkle_tree, validate_symlink_target,
+    DirtyEntry, DirtyEntryKind, DvalinError, EntryKind, FileMode, LeafEntry, LeafKind,
+    MAX_MERKLE_WALK_DEPTH, MaterializeRequest, ObjectId, PathDelta, Permission, RefName, RepoId,
+    StoredChangeset, Tree, TreeId, WalSeq, WorkspaceBackendKind, WorkspaceHandle, WorkspaceId,
+    WorkspaceProvider, WorkspaceStatus, build_merkle_tree, validate_symlink_target,
 };
 use dvalin_proto::v1::{
     AffectedPathsRequest, AffectedPathsResponse, ApiError, BlamePathRequest, BlamePathResponse,
@@ -28,7 +29,8 @@ use dvalin_workspace::{FileDiffEntry, LocalWorkspaceConfig, LocalWorkspaceProvid
 use serde::{Deserialize, Serialize};
 
 use crate::client::{
-    DvalinClient, DvalinClientConfig, decode_frames_into_cas, encode_objects_as_frames,
+    DvalinClient, DvalinClientConfig, MAX_PUT_BATCH_BYTES, decode_frames_into_cas,
+    encode_objects_as_frames,
 };
 use crate::error::{CliError, Result};
 use crate::keys::{
@@ -43,6 +45,7 @@ use crate::output::{
 };
 
 const CAS_SYNC_BATCH_SIZE: usize = 128;
+static REFRESH_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Top-level `dvalin` CLI argument parser.
 #[derive(Clone, Debug, Parser)]
@@ -544,7 +547,10 @@ pub struct InitOutput {
     pub cache_dir: PathBuf,
     /// Local workspaces root directory.
     pub workspaces_dir: PathBuf,
-    /// Saved workspace configuration.
+    /// Whether a bearer capability token was persisted into `.dvalin/config.json`.
+    #[serde(default)]
+    pub token_configured: bool,
+    /// Saved workspace configuration with raw bearer token redacted.
     pub config: WorkspaceConfig,
 }
 
@@ -1021,16 +1027,29 @@ fn cmd_init(cwd: &Path, cli: &Cli, args: &InitArgs) -> Result<SuccessOutcome> {
 
     config.save(&cfg_path)?;
 
+    let token_configured = config
+        .token
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
+    let mut redacted_config = config;
+    redacted_config.token = token_configured.then(|| "[REDACTED]".to_owned());
+
     let out = InitOutput {
         root_dir: cwd.to_path_buf(),
         config_path: cfg_path,
         cas_dir,
         cache_dir,
         workspaces_dir: ws_dir,
-        config,
+        token_configured,
+        config: redacted_config,
+    };
+    let token_label = if token_configured {
+        "[REDACTED]"
+    } else {
+        "none"
     };
     let human = format!(
-        "initialized dvalin metadata in `{}`\n",
+        "initialized dvalin metadata in `{}` (token: {token_label})\n",
         dvalin_dir(cwd).display()
     );
     Ok(SuccessOutcome {
@@ -1071,32 +1090,39 @@ async fn cmd_checkout(
     let root_tree = stored.changeset.tree;
 
     let cas = ctx.open_cas()?;
-    let downloaded_objects = sync_tree_from_server(&client, &cas, &repo, root_tree, events).await?;
+    let mut downloaded_objects =
+        sync_tree_from_server(&client, &cas, &repo, root_tree, &sparse_prefixes, events).await?;
     let provider = ctx.open_workspace_provider();
 
-    if args.force && ctx.workspace_exists(&workspace_id) {
-        provider.destroy(&workspace_id).await?;
-    }
+    let existing_meta = if args.force && ctx.workspace_exists(&workspace_id) {
+        Some(ctx.load_workspace_meta(&workspace_id)?)
+    } else {
+        None
+    };
 
-    let started = Instant::now();
-    let handle = provider
-        .materialize(
-            MaterializeRequest {
-                workspace_id: workspace_id.clone(),
-                repo: repo.clone(),
-                owner: actor.clone(),
-                changeset: changeset_id,
-                root_tree,
-                sparse_prefixes: sparse_prefixes.clone(),
-                destination_hint: args
-                    .dest
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned()),
-            },
-            &cas,
-        )
-        .await?;
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let dest_hint = args
+        .dest
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let (handle, elapsed_ms) = materialize_or_refresh_with_sparse_compat(
+        SparseMaterializeContext {
+            ctx: &ctx,
+            provider: &provider,
+            cas: &cas,
+            client: Some(&client),
+            repo: &repo,
+            actor: &actor,
+            workspace_id: &workspace_id,
+            existing_meta: existing_meta.as_ref(),
+            changeset: changeset_id,
+            root_tree,
+            sparse_prefixes: &sparse_prefixes,
+            destination_hint: dest_hint,
+        },
+        events,
+        &mut downloaded_objects,
+    )
+    .await?;
 
     let mut updated_cfg = ctx.config.clone();
     updated_cfg.repo = Some(repo.clone());
@@ -1386,10 +1412,11 @@ async fn build_and_upload_commit_tree(
     is_initial_empty: bool,
     events: &mut Vec<NdjsonEvent>,
 ) -> Result<(TreeId, usize)> {
+    let client = build_client(cli, Some(&ctx.config))?;
     let mut leaves = if is_initial_empty {
         BTreeMap::new()
     } else {
-        load_tree_leaves_from_cas(cas, meta.root_tree).await?
+        load_tree_leaves_from_cas(cas, meta.root_tree, Some((&client, repo))).await?
     };
 
     let ws_root = Path::new(&handle.root_path);
@@ -1404,7 +1431,6 @@ async fn build_and_upload_commit_tree(
         candidate_sizes.insert(ObjectId::Tree(tree_id), tree_len);
     }
 
-    let client = build_client(cli, Some(&ctx.config))?;
     let uploaded = upload_missing_objects(&client, cas, repo, &candidate_sizes, events).await?;
     Ok((snapshot.root, uploaded))
 }
@@ -1448,31 +1474,31 @@ async fn refresh_workspace_after_commit(
     changeset: &Changeset,
     update_ref: Option<RefName>,
 ) -> Result<()> {
+    let existing_meta = ctx.load_workspace_meta(workspace_id).ok();
     let dest_hint =
         if Path::new(&handle.root_path) == ctx.workspaces_dir.join(workspace_id.as_str()) {
             None
         } else {
             Some(handle.root_path.clone())
         };
-    let existing_sparse = ctx.load_workspace_meta(workspace_id).map_or_else(
-        |_| ctx.config.sparse_prefixes.clone(),
-        |meta| meta.sparse_prefixes,
+    let existing_sparse = existing_meta.as_ref().map_or_else(
+        || ctx.config.sparse_prefixes.clone(),
+        |meta| meta.sparse_prefixes.clone(),
     );
-    provider.destroy(workspace_id).await?;
-    let _refreshed = provider
-        .materialize(
-            MaterializeRequest {
-                workspace_id: workspace_id.clone(),
-                repo: repo.clone(),
-                owner: actor.clone(),
-                changeset: changeset.id,
-                root_tree: changeset.tree,
-                sparse_prefixes: existing_sparse.clone(),
-                destination_hint: dest_hint,
-            },
-            cas,
-        )
-        .await?;
+    let _ = refresh_workspace_atomically(RefreshWorkspaceParams {
+        ctx,
+        provider,
+        cas,
+        existing_meta: existing_meta.as_ref(),
+        workspace_id,
+        repo,
+        actor,
+        changeset: changeset.id,
+        root_tree: changeset.tree,
+        sparse_prefixes: &existing_sparse,
+        destination_hint: dest_hint,
+    })
+    .await?;
 
     let mut updated_cfg = ctx.config.clone();
     updated_cfg.repo = Some(repo.clone());
@@ -1659,13 +1685,21 @@ async fn cmd_sync(
     .await?;
 
     let stored = client.get_changeset(&params.repo, &head).await?;
-    let downloaded_objects =
-        sync_tree_from_server(&client, &cas, &params.repo, stored.changeset.tree, events).await?;
+    let mut downloaded_objects = sync_tree_from_server(
+        &client,
+        &cas,
+        &params.repo,
+        stored.changeset.tree,
+        &params.sparse_prefixes,
+        events,
+    )
+    .await?;
 
     let (handle, elapsed_ms) = rematerialize_synced_workspace(
         &ctx,
         &provider,
         &cas,
+        &client,
         existing_meta.as_ref(),
         &params.workspace_id,
         &params.repo,
@@ -1673,6 +1707,8 @@ async fn cmd_sync(
         head,
         stored.changeset.tree,
         &params.sparse_prefixes,
+        events,
+        &mut downloaded_objects,
     )
     .await?;
 
@@ -1718,6 +1754,7 @@ async fn rematerialize_synced_workspace(
     ctx: &WorkspaceContext,
     provider: &LocalWorkspaceProvider,
     cas: &LocalNvmeCas,
+    client: &DvalinClient,
     existing_meta: Option<&PersistedWorkspaceMeta>,
     workspace_id: &WorkspaceId,
     repo: &RepoId,
@@ -1725,6 +1762,8 @@ async fn rematerialize_synced_workspace(
     head: ChangesetId,
     root_tree: TreeId,
     sparse_prefixes: &[CanonicalPath],
+    events: &mut Vec<NdjsonEvent>,
+    downloaded_objects: &mut usize,
 ) -> Result<(WorkspaceHandle, u64)> {
     let dest_hint = existing_meta.and_then(|meta| {
         if meta.root_path == ctx.workspaces_dir.join(workspace_id.as_str()) {
@@ -1733,26 +1772,306 @@ async fn rematerialize_synced_workspace(
             Some(meta.root_path.to_string_lossy().into_owned())
         }
     });
-    if existing_meta.is_some() {
-        provider.destroy(workspace_id).await?;
-    }
-    let started = Instant::now();
-    let handle = provider
-        .materialize(
-            MaterializeRequest {
-                workspace_id: workspace_id.clone(),
-                repo: repo.clone(),
-                owner: actor.clone(),
-                changeset: head,
-                root_tree,
-                sparse_prefixes: sparse_prefixes.to_vec(),
-                destination_hint: dest_hint,
-            },
+    materialize_or_refresh_with_sparse_compat(
+        SparseMaterializeContext {
+            ctx,
+            provider,
             cas,
-        )
-        .await?;
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok((handle, elapsed_ms))
+            client: Some(client),
+            repo,
+            actor,
+            workspace_id,
+            existing_meta,
+            changeset: head,
+            root_tree,
+            sparse_prefixes,
+            destination_hint: dest_hint,
+        },
+        events,
+        downloaded_objects,
+    )
+    .await
+}
+
+struct SparseMaterializeContext<'a> {
+    ctx: &'a WorkspaceContext,
+    provider: &'a LocalWorkspaceProvider,
+    cas: &'a LocalNvmeCas,
+    client: Option<&'a DvalinClient>,
+    repo: &'a RepoId,
+    actor: &'a ActorId,
+    workspace_id: &'a WorkspaceId,
+    existing_meta: Option<&'a PersistedWorkspaceMeta>,
+    changeset: ChangesetId,
+    root_tree: TreeId,
+    sparse_prefixes: &'a [CanonicalPath],
+    destination_hint: Option<String>,
+}
+
+async fn materialize_or_refresh_with_sparse_compat(
+    params: SparseMaterializeContext<'_>,
+    events: &mut Vec<NdjsonEvent>,
+    downloaded_objects: &mut usize,
+) -> Result<(WorkspaceHandle, u64)> {
+    let first_attempt = refresh_workspace_atomically(RefreshWorkspaceParams {
+        ctx: params.ctx,
+        provider: params.provider,
+        cas: params.cas,
+        existing_meta: params.existing_meta,
+        workspace_id: params.workspace_id,
+        repo: params.repo,
+        actor: params.actor,
+        changeset: params.changeset,
+        root_tree: params.root_tree,
+        sparse_prefixes: params.sparse_prefixes,
+        destination_hint: params.destination_hint.clone(),
+    })
+    .await;
+
+    match first_attempt {
+        Ok(res) => Ok(res),
+        Err(CliError::Core(DvalinError::NotFound { .. }))
+            if !params.sparse_prefixes.is_empty() && params.client.is_some() =>
+        {
+            if let Some(client) = params.client {
+                // Compatibility bridge for workspace backends whose ProjectionCache still reads all
+                // non-sparse blobs during sparse materialization.
+                *downloaded_objects += sync_tree_from_server(
+                    client,
+                    params.cas,
+                    params.repo,
+                    params.root_tree,
+                    &[],
+                    events,
+                )
+                .await?;
+            }
+            refresh_workspace_atomically(RefreshWorkspaceParams {
+                ctx: params.ctx,
+                provider: params.provider,
+                cas: params.cas,
+                existing_meta: params.existing_meta,
+                workspace_id: params.workspace_id,
+                repo: params.repo,
+                actor: params.actor,
+                changeset: params.changeset,
+                root_tree: params.root_tree,
+                sparse_prefixes: params.sparse_prefixes,
+                destination_hint: params.destination_hint,
+            })
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+struct RefreshWorkspaceParams<'a> {
+    ctx: &'a WorkspaceContext,
+    provider: &'a LocalWorkspaceProvider,
+    cas: &'a LocalNvmeCas,
+    existing_meta: Option<&'a PersistedWorkspaceMeta>,
+    workspace_id: &'a WorkspaceId,
+    repo: &'a RepoId,
+    actor: &'a ActorId,
+    changeset: ChangesetId,
+    root_tree: TreeId,
+    sparse_prefixes: &'a [CanonicalPath],
+    destination_hint: Option<String>,
+}
+
+struct WorkspaceBackupPaths {
+    target_dir: PathBuf,
+    backup_dir: PathBuf,
+    moved_dir: bool,
+    idx_path: PathBuf,
+    backup_idx: PathBuf,
+    moved_idx: bool,
+    meta_path: PathBuf,
+    backup_meta: PathBuf,
+    moved_meta: bool,
+}
+
+async fn refresh_workspace_atomically(
+    params: RefreshWorkspaceParams<'_>,
+) -> Result<(WorkspaceHandle, u64)> {
+    let target_req = MaterializeRequest {
+        workspace_id: params.workspace_id.clone(),
+        repo: params.repo.clone(),
+        owner: params.actor.clone(),
+        changeset: params.changeset,
+        root_tree: params.root_tree,
+        sparse_prefixes: params.sparse_prefixes.to_vec(),
+        destination_hint: params.destination_hint.clone(),
+    };
+
+    let Some(old_meta) = params.existing_meta else {
+        let started = Instant::now();
+        let handle = params.provider.materialize(target_req, params.cas).await?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok((handle, elapsed_ms));
+    };
+
+    let seq = REFRESH_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staging_ws_id = WorkspaceId::parse(&format!("dvalin-stage-{pid}-{seq}"))?;
+    let target_dest = params.destination_hint.as_ref().map_or_else(
+        || params.ctx.workspaces_dir.join(params.workspace_id.as_str()),
+        PathBuf::from,
+    );
+    let staging_dir = sibling_temp_workspace_path(&target_dest, "stage", pid, seq);
+    let stage_req = MaterializeRequest {
+        workspace_id: staging_ws_id.clone(),
+        repo: params.repo.clone(),
+        owner: params.actor.clone(),
+        changeset: params.changeset,
+        root_tree: params.root_tree,
+        sparse_prefixes: params.sparse_prefixes.to_vec(),
+        destination_hint: Some(staging_dir.to_string_lossy().into_owned()),
+    };
+
+    let started = Instant::now();
+    if let Err(err) = params.provider.materialize(stage_req, params.cas).await {
+        let _ = params.provider.destroy(&staging_ws_id).await;
+        remove_dir_if_exists_best_effort(&staging_dir);
+        return Err(err.into());
+    }
+
+    if old_meta.backend == WorkspaceBackendKind::LinuxOverlayFs {
+        let _ = params.provider.destroy(&staging_ws_id).await;
+        remove_dir_if_exists_best_effort(&staging_dir);
+        params.provider.destroy(params.workspace_id).await?;
+        let handle = params.provider.materialize(target_req, params.cas).await?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok((handle, elapsed_ms));
+    }
+
+    let mut backup = match backup_existing_workspace(
+        params.ctx,
+        params.workspace_id,
+        &old_meta.root_path,
+        pid,
+        seq,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = params.provider.destroy(&staging_ws_id).await;
+            remove_dir_if_exists_best_effort(&staging_dir);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = params.provider.destroy(params.workspace_id).await {
+        restore_backed_up_workspace(&mut backup);
+        let _ = params.provider.destroy(&staging_ws_id).await;
+        remove_dir_if_exists_best_effort(&staging_dir);
+        return Err(err.into());
+    }
+
+    match params.provider.materialize(target_req, params.cas).await {
+        Ok(handle) => {
+            cleanup_backup_workspace(&backup);
+            let _ = params.provider.destroy(&staging_ws_id).await;
+            remove_dir_if_exists_best_effort(&staging_dir);
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok((handle, elapsed_ms))
+        }
+        Err(err) => {
+            let _ = params.provider.destroy(params.workspace_id).await;
+            remove_dir_if_exists_best_effort(&target_dest);
+            restore_backed_up_workspace(&mut backup);
+            let _ = params.provider.destroy(&staging_ws_id).await;
+            remove_dir_if_exists_best_effort(&staging_dir);
+            Err(err.into())
+        }
+    }
+}
+
+fn sibling_temp_workspace_path(target: &Path, kind: &str, pid: u32, seq: u64) -> PathBuf {
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    target.with_file_name(format!(".dvalin-{kind}-{base_name}-{pid}-{seq}"))
+}
+
+fn backup_existing_workspace(
+    ctx: &WorkspaceContext,
+    workspace_id: &WorkspaceId,
+    old_root_path: &Path,
+    pid: u32,
+    seq: u64,
+) -> Result<WorkspaceBackupPaths> {
+    let state_dir = ctx.state_dir();
+    let idx_path = state_dir.join(format!("{workspace_id}.idx"));
+    let meta_path = ctx.meta_path(workspace_id);
+    let mut backup = WorkspaceBackupPaths {
+        target_dir: old_root_path.to_path_buf(),
+        backup_dir: sibling_temp_workspace_path(old_root_path, "bak", pid, seq),
+        moved_dir: false,
+        idx_path: idx_path.clone(),
+        backup_idx: state_dir.join(format!(".{workspace_id}.idx.bak.{pid}.{seq}")),
+        moved_idx: false,
+        meta_path: meta_path.clone(),
+        backup_meta: state_dir.join(format!(".{workspace_id}.meta.json.bak.{pid}.{seq}")),
+        moved_meta: false,
+    };
+
+    if backup.target_dir.exists() {
+        if let Err(err) = fs::rename(&backup.target_dir, &backup.backup_dir) {
+            return Err(CliError::io_path(&backup.target_dir, err));
+        }
+        backup.moved_dir = true;
+    }
+
+    if backup.idx_path.exists() {
+        if let Err(err) = fs::rename(&backup.idx_path, &backup.backup_idx) {
+            restore_backed_up_workspace(&mut backup);
+            return Err(CliError::io_path(&backup.idx_path, err));
+        }
+        backup.moved_idx = true;
+    }
+
+    if backup.meta_path.exists() {
+        if let Err(err) = fs::rename(&backup.meta_path, &backup.backup_meta) {
+            restore_backed_up_workspace(&mut backup);
+            return Err(CliError::io_path(&backup.meta_path, err));
+        }
+        backup.moved_meta = true;
+    }
+
+    Ok(backup)
+}
+
+fn restore_backed_up_workspace(backup: &mut WorkspaceBackupPaths) {
+    if backup.moved_meta && backup.backup_meta.exists() {
+        let _ = fs::rename(&backup.backup_meta, &backup.meta_path);
+        backup.moved_meta = false;
+    }
+    if backup.moved_idx && backup.backup_idx.exists() {
+        let _ = fs::rename(&backup.backup_idx, &backup.idx_path);
+        backup.moved_idx = false;
+    }
+    if backup.moved_dir && backup.backup_dir.exists() {
+        remove_dir_if_exists_best_effort(&backup.target_dir);
+        let _ = fs::rename(&backup.backup_dir, &backup.target_dir);
+        backup.moved_dir = false;
+    }
+}
+
+fn cleanup_backup_workspace(backup: &WorkspaceBackupPaths) {
+    if backup.moved_meta {
+        let _ = fs::remove_file(&backup.backup_meta);
+    }
+    if backup.moved_idx {
+        let _ = fs::remove_file(&backup.backup_idx);
+    }
+    if backup.moved_dir {
+        remove_dir_if_exists_best_effort(&backup.backup_dir);
+    }
+}
+
+fn remove_dir_if_exists_best_effort(path: &Path) {
+    let _ = fs::remove_dir_all(path);
 }
 
 fn build_up_to_date_sync_outcome(
@@ -1888,28 +2207,33 @@ async fn cmd_workspace_create(
     let cas = ctx.open_cas()?;
     let provider = ctx.open_workspace_provider();
 
-    let (changeset_id, root_tree, downloaded_objects) =
-        resolve_workspace_create_target(ctx, cli, &cas, &repo, args, events).await?;
+    let (changeset_id, root_tree, mut downloaded_objects, client_opt) =
+        resolve_workspace_create_target(ctx, cli, &cas, &repo, args, &sparse_prefixes, events)
+            .await?;
 
-    let started = Instant::now();
-    let handle = provider
-        .materialize(
-            MaterializeRequest {
-                workspace_id: workspace_id.clone(),
-                repo: repo.clone(),
-                owner: actor.clone(),
-                changeset: changeset_id,
-                root_tree,
-                sparse_prefixes: sparse_prefixes.clone(),
-                destination_hint: args
-                    .dest
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned()),
-            },
-            &cas,
-        )
-        .await?;
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let dest_hint = args
+        .dest
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let (handle, elapsed_ms) = materialize_or_refresh_with_sparse_compat(
+        SparseMaterializeContext {
+            ctx,
+            provider: &provider,
+            cas: &cas,
+            client: client_opt.as_ref(),
+            repo: &repo,
+            actor: &actor,
+            workspace_id: &workspace_id,
+            existing_meta: None,
+            changeset: changeset_id,
+            root_tree,
+            sparse_prefixes: &sparse_prefixes,
+            destination_hint: dest_hint,
+        },
+        events,
+        &mut downloaded_objects,
+    )
+    .await?;
 
     if args.activate || ctx.config.workspace_id.is_none() {
         let mut updated = ctx.config.clone();
@@ -1955,8 +2279,9 @@ async fn resolve_workspace_create_target(
     cas: &LocalNvmeCas,
     repo: &RepoId,
     args: &WorkspaceCreateArgs,
+    sparse_prefixes: &[CanonicalPath],
     events: &mut Vec<NdjsonEvent>,
-) -> Result<(ChangesetId, TreeId, usize)> {
+) -> Result<(ChangesetId, TreeId, usize, Option<DvalinClient>)> {
     if args.ref_name.is_some() || args.changeset.is_some() {
         let client = build_client(cli, Some(&ctx.config))?;
         let (_, target_cs) = resolve_checkout_target(
@@ -1968,12 +2293,19 @@ async fn resolve_workspace_create_target(
         )
         .await?;
         let stored = client.get_changeset(repo, &target_cs).await?;
-        let downloaded =
-            sync_tree_from_server(&client, cas, repo, stored.changeset.tree, events).await?;
-        return Ok((target_cs, stored.changeset.tree, downloaded));
+        let downloaded = sync_tree_from_server(
+            &client,
+            cas,
+            repo,
+            stored.changeset.tree,
+            sparse_prefixes,
+            events,
+        )
+        .await?;
+        return Ok((target_cs, stored.changeset.tree, downloaded, Some(client)));
     }
     if let (Some(cs), Some(tree)) = (ctx.config.base_changeset, ctx.config.root_tree) {
-        return Ok((cs, tree, 0));
+        return Ok((cs, tree, 0, None));
     }
     if let Some(server) = resolve_server_url_optional(cli, Some(&ctx.config)) {
         let client = DvalinClient::new(
@@ -1984,13 +2316,20 @@ async fn resolve_workspace_create_target(
         let (_, target_cs) =
             resolve_checkout_target(&client, repo, None, None, ctx.config.branch.as_ref()).await?;
         let stored = client.get_changeset(repo, &target_cs).await?;
-        let downloaded =
-            sync_tree_from_server(&client, cas, repo, stored.changeset.tree, events).await?;
-        return Ok((target_cs, stored.changeset.tree, downloaded));
+        let downloaded = sync_tree_from_server(
+            &client,
+            cas,
+            repo,
+            stored.changeset.tree,
+            sparse_prefixes,
+            events,
+        )
+        .await?;
+        return Ok((target_cs, stored.changeset.tree, downloaded, Some(client)));
     }
     let empty_tree = Tree::new();
     let empty_tree_id = cas.put_tree(&empty_tree).await?;
-    Ok((ChangesetId::from_bytes([0u8; 32]), empty_tree_id, 0))
+    Ok((ChangesetId::from_bytes([0u8; 32]), empty_tree_id, 0, None))
 }
 
 async fn cmd_workspace_prune(
@@ -2756,37 +3095,90 @@ async fn resolve_query_changeset(
     ))
 }
 
-async fn sync_tree_from_server(
+fn should_descend_sparse_dir(dir_path: &CanonicalPath, sparse_prefixes: &[CanonicalPath]) -> bool {
+    if sparse_prefixes.is_empty() {
+        return true;
+    }
+    sparse_prefixes
+        .iter()
+        .any(|prefix| dir_path.starts_with_prefix(prefix) || prefix.starts_with_prefix(dir_path))
+}
+
+fn should_include_sparse_leaf(
+    leaf_path: &CanonicalPath,
+    sparse_prefixes: &[CanonicalPath],
+) -> bool {
+    if sparse_prefixes.is_empty() {
+        return true;
+    }
+    sparse_prefixes
+        .iter()
+        .any(|prefix| leaf_path.starts_with_prefix(prefix))
+}
+
+/// Synchronizes missing `Tree` and `Blob` CAS objects for `root_tree` from `client` into `cas`.
+///
+/// When `sparse_prefixes` is non-empty, prunes directory traversal and blob downloads to entries
+/// matching at least one prefix, skipping unrelated subdirectories and blobs.
+///
+/// # Errors
+///
+/// Returns [`CliError::NotFound`] if the server lacks a required object, [`CliError::Core`] on
+/// Merkle depth overflow or digest verification mismatch, [`CliError::Http`] / [`CliError::Api`] on
+/// transport/server error, or [`CliError::Cas`] on local CAS failure.
+pub async fn sync_tree_from_server(
     client: &DvalinClient,
     cas: &LocalNvmeCas,
     repo: &RepoId,
     root_tree: TreeId,
+    sparse_prefixes: &[CanonicalPath],
     events: &mut Vec<NdjsonEvent>,
 ) -> Result<usize> {
-    let mut visited_trees = BTreeSet::new();
-    let mut frontier = vec![root_tree];
+    let mut visited_trees: BTreeSet<(TreeId, Option<CanonicalPath>)> = BTreeSet::new();
+    let mut frontier: Vec<(TreeId, Option<CanonicalPath>)> = vec![(root_tree, None)];
     let mut needed_blobs = BTreeSet::new();
     let mut downloaded = 0usize;
+    let mut depth = 0usize;
 
     while !frontier.is_empty() {
-        let frontier_objs: Vec<ObjectId> = frontier.iter().copied().map(ObjectId::Tree).collect();
+        if depth > MAX_MERKLE_WALK_DEPTH {
+            return Err(CliError::Core(DvalinError::InvalidTree(format!(
+                "tree depth exceeds MAX_MERKLE_WALK_DEPTH ({MAX_MERKLE_WALK_DEPTH})"
+            ))));
+        }
+        depth = depth.saturating_add(1);
+
+        let frontier_objs: Vec<ObjectId> = frontier
+            .iter()
+            .map(|(tree_id, _)| ObjectId::Tree(*tree_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         downloaded += fetch_missing_objects(client, cas, repo, &frontier_objs).await?;
 
         let mut next_frontier = Vec::new();
-        for tree_id in frontier {
-            if !visited_trees.insert(tree_id) {
+        for (tree_id, dir_prefix) in frontier {
+            if !visited_trees.insert((tree_id, dir_prefix.clone())) {
                 continue;
             }
             let tree = cas.get_tree(&tree_id).await?;
             for entry in tree.entries() {
+                let child_path = match &dir_prefix {
+                    None => CanonicalPath::parse(&entry.name)?,
+                    Some(parent) => parent.join_segment(&entry.name)?,
+                };
                 match entry.kind {
                     EntryKind::Tree { id } => {
-                        if !visited_trees.contains(&id) {
-                            next_frontier.push(id);
+                        if should_descend_sparse_dir(&child_path, sparse_prefixes)
+                            && !visited_trees.contains(&(id, Some(child_path.clone())))
+                        {
+                            next_frontier.push((id, Some(child_path)));
                         }
                     }
                     EntryKind::Blob { id, .. } | EntryKind::Symlink { target: id } => {
-                        needed_blobs.insert(ObjectId::Blob(id));
+                        if should_include_sparse_leaf(&child_path, sparse_prefixes) {
+                            needed_blobs.insert(ObjectId::Blob(id));
+                        }
                     }
                 }
             }
@@ -2871,12 +3263,26 @@ async fn fetch_missing_objects(
 async fn load_tree_leaves_from_cas(
     cas: &LocalNvmeCas,
     root_tree: TreeId,
+    remote: Option<(&DvalinClient, &RepoId)>,
 ) -> Result<BTreeMap<CanonicalPath, LeafEntry>> {
     let mut leaves = BTreeMap::new();
     let mut stack: Vec<(TreeId, Option<CanonicalPath>)> = vec![(root_tree, None)];
 
     while let Some((tree_id, prefix)) = stack.pop() {
-        let tree = cas.get_tree(&tree_id).await?;
+        let tree = match cas.get_tree(&tree_id).await {
+            Ok(tree) => tree,
+            Err(DvalinError::NotFound { .. }) => {
+                let Some((client, repo)) = remote else {
+                    return Err(CliError::Core(DvalinError::NotFound {
+                        entity: "tree".to_owned(),
+                        key: tree_id.to_hex(),
+                    }));
+                };
+                fetch_missing_objects(client, cas, repo, &[ObjectId::Tree(tree_id)]).await?;
+                cas.get_tree(&tree_id).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
         for entry in tree.entries() {
             let child_path = match &prefix {
                 None => CanonicalPath::parse(&entry.name)?,
@@ -3015,9 +3421,9 @@ async fn upload_missing_objects(
     let total = u64::try_from(to_upload.len()).unwrap_or(u64::MAX);
     let mut uploaded = 0usize;
 
-    for chunk in to_upload.chunks(CAS_SYNC_BATCH_SIZE) {
+    for chunk in chunk_upload_ids_by_budget(&to_upload, candidate_sizes) {
         let frames =
-            encode_objects_as_frames(cas, chunk, candidate_sizes, ObjectEncoding::Raw).await?;
+            encode_objects_as_frames(cas, &chunk, candidate_sizes, ObjectEncoding::Raw).await?;
         let put_resp = client.put_batch(&frames).await?;
         uploaded += put_resp.stored.len() + put_resp.deduplicated.len();
         events.push(NdjsonEvent::Progress {
@@ -3030,6 +3436,34 @@ async fn upload_missing_objects(
     Ok(uploaded)
 }
 
+fn chunk_upload_ids_by_budget(
+    ids: &[ObjectId],
+    candidate_sizes: &BTreeMap<ObjectId, u64>,
+) -> Vec<Vec<ObjectId>> {
+    let max_bytes = u64::try_from(MAX_PUT_BATCH_BYTES).unwrap_or(u64::MAX);
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0u64;
+
+    for &id in ids {
+        let size = candidate_sizes.get(&id).copied().unwrap_or(0);
+        if !current.is_empty()
+            && (current.len() >= CAS_SYNC_BATCH_SIZE
+                || current_bytes.saturating_add(size) > max_bytes)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(id);
+        current_bytes = current_bytes.saturating_add(size);
+    }
+
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 /// Helper constructor for [`PathConflict`] formatting tests and diagnostics.
 #[must_use]
 pub fn format_conflicts_summary(conflicts: &[PathConflict]) -> String {
@@ -3040,3 +3474,60 @@ pub fn format_conflicts_summary(conflicts: &[PathConflict]) -> String {
 
 /// Re-export [`StoredChangeset`] helper for callers inspecting commit history payloads.
 pub type HistoryRecord = StoredChangeset;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn workspace_backup_and_restore_preserves_files_and_state() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cas_dir = dvalin_dir(root).join("cas");
+        let cache_dir = dvalin_dir(root).join("cache");
+        let ws_dir = workspaces_dir(root);
+        let state_dir = ws_dir.join(".dvalin-state");
+        fs::create_dir_all(&state_dir)?;
+
+        let ws_id = WorkspaceId::parse("ws-rollback")?;
+        let old_root = ws_dir.join(ws_id.as_str());
+        fs::create_dir_all(old_root.join("src"))?;
+        fs::write(old_root.join("src/lib.rs"), b"original-content")?;
+
+        let idx_path = state_dir.join(format!("{ws_id}.idx"));
+        let meta_path = state_dir.join(format!("{ws_id}.meta.json"));
+        fs::write(&idx_path, b"idx-v1")?;
+        fs::write(&meta_path, b"meta-v1")?;
+
+        let cfg = WorkspaceConfig::new(cas_dir, cache_dir);
+        let cfg_path = config_file_path(root);
+        cfg.save(&cfg_path)?;
+        let ctx = WorkspaceContext {
+            root_dir: root.to_path_buf(),
+            config_path: cfg_path,
+            workspaces_dir: ws_dir,
+            config: cfg,
+        };
+
+        let mut backup = backup_existing_workspace(&ctx, &ws_id, &old_root, 1234, 7)?;
+        assert!(!old_root.exists());
+        assert!(!idx_path.exists());
+        assert!(!meta_path.exists());
+
+        // Simulate partial failed materialization in target dir before rollback.
+        fs::create_dir_all(&old_root)?;
+        fs::write(old_root.join("partial.tmp"), b"corrupt")?;
+
+        restore_backed_up_workspace(&mut backup);
+        assert_eq!(
+            fs::read_to_string(old_root.join("src/lib.rs"))?,
+            "original-content"
+        );
+        assert!(!old_root.join("partial.tmp").exists());
+        assert_eq!(fs::read_to_string(&idx_path)?, "idx-v1");
+        assert_eq!(fs::read_to_string(&meta_path)?, "meta-v1");
+        Ok(())
+    }
+}

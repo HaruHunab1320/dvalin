@@ -2,23 +2,26 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
 use dvalin_cli::{
-    CliApp, ConflictDetail, DvalinClient, DvalinClientConfig, WorkspaceConfig, config_file_path,
-    decode_bearer_token, decode_frames_into_cas, encode_objects_as_frames, verify_capability_token,
+    CliApp, CliError, ConflictDetail, DvalinClient, DvalinClientConfig, InitOutput,
+    MAX_PUT_BATCH_BYTES, MAX_PUT_BATCH_FRAMES, WorkspaceConfig, config_file_path,
+    decode_bearer_token, decode_frames_into_cas, encode_objects_as_frames, sync_tree_from_server,
+    verify_capability_token,
 };
 use dvalin_core::{
     ActorId, BlameEntry, BlobId, CanonicalPath, CasStore, Changeset, ChangesetBody, ChangesetId,
-    DeltaKind, EntryKind, FileMode, LeafEntry, LeafKind, PathDelta, Permission, RefName, RefRecord,
-    RepoId, StoredChangeset, Tree, TreeId, TreeMergeOutcome, WalSeq, affected_subtrees,
-    build_merkle_tree, diff_trees, merge_trees,
+    DeltaKind, DvalinError, EntryKind, FileMode, LeafEntry, LeafKind, ObjectId, PathDelta,
+    Permission, RefName, RefRecord, RepoId, StoredChangeset, Tree, TreeEntry, TreeId,
+    TreeMergeOutcome, WalSeq, affected_subtrees, build_merkle_tree, diff_trees, merge_trees,
 };
 use dvalin_proto::v1::{
     AffectedPathsRequest, AffectedPathsResponse, AffectedSubtree, ApiError, ApiErrorCode,
@@ -26,7 +29,7 @@ use dvalin_proto::v1::{
     CommitRequest, CommitResponse, DiffChangesetsRequest, DiffChangesetsResponse, GetBatchRequest,
     HasManyRequest, HasManyResponse, LandRequest, LandResponse, ListTreeRequest, ListTreeResponse,
     LogHistoryRequest, LogHistoryResponse, MergeConflictHunk, MergeRequest, MergeResponse,
-    NdjsonEvent, PathConflict, PathConflictKind, PutBatchResponse, ReadFileRequest,
+    NdjsonEvent, ObjectEncoding, PathConflict, PathConflictKind, PutBatchResponse, ReadFileRequest,
     ReadFileResponse, RebaseRequest, TreeListingItem,
 };
 use ed25519_dalek::VerifyingKey;
@@ -2396,5 +2399,818 @@ async fn sync_preserves_full_workspace_after_sparse_secondary_checkout() -> Test
         fs::read_to_string(ws_init_dir.join("src/lib.rs"))?,
         "pub fn v() -> u32 { 2 }\n"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_client_bypasses_dead_proxy_env_vars() -> TestResult {
+    let (server_url, server_state, _server_dir) = start_mock_server().await?;
+    let repo = RepoId::parse("dvalin")?;
+    let (cs1, _) = seed_initial_repo(&server_state, &repo).await?;
+
+    let tmp = tempfile::tempdir()?;
+    let app = CliApp::new(Some(tmp.path().to_path_buf()));
+    let key_path = tmp.path().join("proxy.key");
+    let _ = dvalin_cli::generate_keypair_file(&key_path)?;
+    let signing_key = dvalin_cli::load_signing_key(&key_path)?;
+    server_state.set_trusted_issuer(signing_key.verifying_key())?;
+
+    let tok_exec = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "auth",
+            "token-sign",
+            "--key",
+            key_path.to_str().ok_or("utf8")?,
+            "--repo",
+            "dvalin",
+            "--subject",
+            "agent:proxy-test",
+            "--permission",
+            "read",
+        ])
+        .await?;
+    let tok_env: CliJsonEnvelope<dvalin_cli::AuthTokenSignOutput> =
+        serde_json::from_str(tok_exec.stdout.trim())?;
+    let token = tok_env.data.ok_or("missing token")?.token;
+
+    let bin_path = env!("CARGO_BIN_EXE_dvalin");
+    let out = tokio::process::Command::new(bin_path)
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env("all_proxy", "http://127.0.0.1:9")
+        .env("DVALIN_TOKEN", &token)
+        .args([
+            "--json",
+            "--server",
+            &server_url,
+            "query",
+            "read",
+            "--repo",
+            "dvalin",
+            "--changeset",
+            &cs1.to_hex(),
+            "--path",
+            "README.md",
+        ])
+        .output()
+        .await?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "loopback client failed under dead proxy env: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env: CliJsonEnvelope<ReadFileResponse> = serde_json::from_slice(&out.stdout)?;
+    assert!(env.ok);
+    assert_eq!(
+        env.data.ok_or("missing read data")?.data,
+        b"# Dvalin\nhello world\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn config_file_has_0600_mode_and_init_json_redacts_token() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path();
+    let app = CliApp::new(Some(cwd.to_path_buf()));
+    let raw_token = "bearer-secret-token-value-must-not-leak";
+
+    let init_json = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--token",
+            raw_token,
+            "init",
+            "--repo",
+            "dvalin",
+            "--actor",
+            "agent:sec",
+        ])
+        .await?;
+    assert_eq!(init_json.exit_code, CliExitCode::Success);
+    assert!(
+        !init_json.stdout.contains(raw_token),
+        "init --json leaked raw bearer token: {}",
+        init_json.stdout
+    );
+    let env: CliJsonEnvelope<InitOutput> = serde_json::from_str(init_json.stdout.trim())?;
+    let init_out = env.data.ok_or("missing InitOutput")?;
+    assert!(init_out.token_configured);
+    assert_eq!(init_out.config.token.as_deref(), Some("[REDACTED]"));
+
+    let init_human = app
+        .run_args([
+            "dvalin",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--token",
+            raw_token,
+            "init",
+            "--force",
+            "--repo",
+            "dvalin",
+        ])
+        .await?;
+    assert_eq!(init_human.exit_code, CliExitCode::Success);
+    assert!(!init_human.stdout.contains(raw_token));
+    assert!(init_human.stdout.contains("[REDACTED]"));
+
+    let cfg_path = config_file_path(cwd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cfg_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = WorkspaceConfig::load(&cfg_path)?;
+    assert_eq!(loaded.token.as_deref(), Some(raw_token));
+    assert!(!format!("{loaded:?}").contains(raw_token));
+
+    // Re-init without token reports token_configured = false while preserving 0o600 permissions.
+    let dir_empty = tempfile::tempdir()?;
+    let app_empty = CliApp::new(Some(dir_empty.path().to_path_buf()));
+    let empty_init = app_empty.run_args(["dvalin", "--json", "init"]).await?;
+    assert_eq!(empty_init.exit_code, CliExitCode::Success);
+    let empty_env: CliJsonEnvelope<InitOutput> = serde_json::from_str(empty_init.stdout.trim())?;
+    let empty_data = empty_env.data.ok_or("missing empty InitOutput")?;
+    assert!(!empty_data.token_configured);
+    assert_eq!(empty_data.config.token, None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(config_file_path(dir_empty.path()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupted_frame_and_tampered_changeset_id_are_rejected() -> TestResult {
+    let dst_dir = tempfile::tempdir()?;
+    let dst_cas = LocalNvmeCas::new(LocalCasConfig::new(dst_dir.path()))?;
+    let helper_dir = tempfile::tempdir()?;
+    let helper_cas = LocalNvmeCas::new(LocalCasConfig::new(helper_dir.path()))?;
+
+    // 1. Raw blob frame whose payload digest does not match Header ID is rejected BEFORE put_blob.
+    let expected_blob = BlobId::hash_bytes(b"authentic-blob");
+    let bogus_bytes = b"tampered-raw-payload";
+    let bogus_blob = helper_cas.put_blob(bogus_bytes).await?;
+    let raw_frames = vec![
+        CasStreamFrame::Header {
+            id: ObjectId::Blob(expected_blob),
+            uncompressed_size: u64::try_from(bogus_bytes.len())?,
+            encoding: ObjectEncoding::Raw,
+        },
+        CasStreamFrame::Chunk {
+            id: ObjectId::Blob(expected_blob),
+            chunk_index: 0,
+            data: bogus_bytes.to_vec(),
+        },
+        CasStreamFrame::EndOfObject {
+            id: ObjectId::Blob(expected_blob),
+        },
+        CasStreamFrame::Done { object_count: 1 },
+    ];
+    let frame_err = decode_frames_into_cas(&raw_frames, &[ObjectId::Blob(expected_blob)], &dst_cas)
+        .await
+        .err()
+        .ok_or("expected HashMismatch for corrupted raw frame")?;
+    assert!(matches!(
+        frame_err,
+        CliError::Core(DvalinError::HashMismatch { .. })
+    ));
+    assert!(!dst_cas.has_blob(&expected_blob).await?);
+    assert!(
+        !dst_cas.has_blob(&bogus_blob).await?,
+        "corrupted raw payload must not be persisted into CAS before verification"
+    );
+
+    // 2. Zstd frame with mismatched digest is rejected cleanly without persisting.
+    let zstd_tampered = helper_cas
+        .get_compressed_object(&ObjectId::Blob(bogus_blob))
+        .await?;
+    let zstd_frames = vec![
+        CasStreamFrame::Header {
+            id: ObjectId::Blob(expected_blob),
+            uncompressed_size: u64::try_from(bogus_bytes.len())?,
+            encoding: ObjectEncoding::Zstd,
+        },
+        CasStreamFrame::Chunk {
+            id: ObjectId::Blob(expected_blob),
+            chunk_index: 0,
+            data: zstd_tampered,
+        },
+        CasStreamFrame::EndOfObject {
+            id: ObjectId::Blob(expected_blob),
+        },
+        CasStreamFrame::Done { object_count: 1 },
+    ];
+    let zstd_err = decode_frames_into_cas(&zstd_frames, &[ObjectId::Blob(expected_blob)], &dst_cas)
+        .await
+        .err()
+        .ok_or("expected HashMismatch for corrupted zstd frame")?;
+    assert!(matches!(
+        zstd_err,
+        CliError::Core(DvalinError::HashMismatch { .. })
+    ));
+    assert!(!dst_cas.has_blob(&expected_blob).await?);
+    assert!(!dst_cas.has_blob(&bogus_blob).await?);
+
+    // 3. Corrupted Changeset ID or fields returned by server are rejected by get_changeset.
+    verify_tampered_changeset_rejection().await
+}
+
+async fn verify_tampered_changeset_rejection() -> TestResult {
+    let repo = RepoId::parse("dvalin")?;
+    let tree_id = TreeId::hash_canonical(b"tree");
+    let valid_cs = Changeset::from_body(ChangesetBody {
+        repo: repo.clone(),
+        parents: Vec::new(),
+        tree: tree_id,
+        author: ActorId::parse("agent:test")?,
+        timestamp_ms: 1_700_000_000_000,
+        message: "authentic".to_owned(),
+        deltas: Vec::new(),
+        metadata: BTreeMap::new(),
+    })?;
+    let other_cs = Changeset::from_body(ChangesetBody {
+        repo: repo.clone(),
+        parents: Vec::new(),
+        tree: tree_id,
+        author: ActorId::parse("agent:test")?,
+        timestamp_ms: 1_700_000_000_001,
+        message: "other".to_owned(),
+        deltas: Vec::new(),
+        metadata: BTreeMap::new(),
+    })?;
+
+    let mut tampered_body_cs = valid_cs.clone();
+    "evil-tampered-message".clone_into(&mut tampered_body_cs.message);
+
+    let requested_id = valid_cs.id;
+    let swap_id = other_cs.id;
+    let mut responses = HashMap::new();
+    responses.insert(
+        requested_id.to_hex(),
+        StoredChangeset {
+            seq: WalSeq(1),
+            changeset: tampered_body_cs,
+        },
+    );
+    responses.insert(
+        swap_id.to_hex(),
+        StoredChangeset {
+            seq: WalSeq(2),
+            changeset: valid_cs,
+        },
+    );
+    let shared_map = Arc::new(responses);
+
+    let app = Router::new().route(
+        "/v1/changesets/{repo}/{cs_id}",
+        get(move |AxumPath((_r, cs_hex)): AxumPath<(String, String)>| {
+            let map = Arc::clone(&shared_map);
+            async move {
+                match map.get(&cs_hex) {
+                    Some(stored) => Json(stored.clone()).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = DvalinClient::new(DvalinClientConfig::new(format!("http://{addr}")))?;
+    let body_err = client
+        .get_changeset(&repo, &requested_id)
+        .await
+        .err()
+        .ok_or("expected HashMismatch on tampered changeset body")?;
+    assert!(matches!(
+        body_err,
+        CliError::Core(DvalinError::HashMismatch { .. })
+    ));
+
+    let swap_err = client
+        .get_changeset(&repo, &swap_id)
+        .await
+        .err()
+        .ok_or("expected HashMismatch on substituted changeset")?;
+    assert!(matches!(
+        swap_err,
+        CliError::Core(DvalinError::HashMismatch { .. })
+    ));
+    Ok(())
+}
+
+async fn start_put_batch_recording_server(
+    server_cas: LocalNvmeCas,
+    call_count: Arc<AtomicUsize>,
+    batch_object_counts: Arc<Mutex<Vec<usize>>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let app = Router::new()
+        .route(
+            "/v1/cas/put-batch",
+            post(move |Json(frames): Json<Vec<CasStreamFrame>>| {
+                let cas = server_cas.clone();
+                let calls = Arc::clone(&call_count);
+                let counts = Arc::clone(&batch_object_counts);
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let mut candidate_ids = Vec::new();
+                    let mut bytes_received = 0u64;
+                    for frame in &frames {
+                        match frame {
+                            CasStreamFrame::Header { id, .. } => candidate_ids.push(*id),
+                            CasStreamFrame::Chunk { data, .. } => {
+                                bytes_received = bytes_received
+                                    .saturating_add(u64::try_from(data.len()).unwrap_or(0));
+                            }
+                            CasStreamFrame::EndOfObject { .. } | CasStreamFrame::Done { .. } => {}
+                        }
+                    }
+                    if let Ok(mut guard) = counts.lock() {
+                        guard.push(candidate_ids.len());
+                    }
+                    if let Err(err) = decode_frames_into_cas(&frames, &candidate_ids, &cas).await {
+                        return api_error_response(
+                            StatusCode::BAD_REQUEST,
+                            ApiErrorCode::InvalidRequest,
+                            err.to_string(),
+                        );
+                    }
+                    Json(PutBatchResponse {
+                        stored: candidate_ids,
+                        deduplicated: Vec::new(),
+                        bytes_received,
+                    })
+                    .into_response()
+                }
+            }),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{addr}"))
+}
+
+#[tokio::test]
+async fn put_batch_chunks_multi_object_uploads_by_byte_budget_and_handles_large_object()
+-> TestResult {
+    let server_dir = tempfile::tempdir()?;
+    let server_cas = LocalNvmeCas::new(LocalCasConfig::new(server_dir.path()))?;
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let batch_object_counts = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let server_url = start_put_batch_recording_server(
+        server_cas.clone(),
+        Arc::clone(&call_count),
+        Arc::clone(&batch_object_counts),
+    )
+    .await?;
+
+    let upload_dir = tempfile::tempdir()?;
+    let client_cas = LocalNvmeCas::new(LocalCasConfig::new(upload_dir.path()))?;
+    let client = DvalinClient::new(DvalinClientConfig::new(server_url))?;
+
+    // 1. Three 6 MiB blobs (18 MiB total > 16 MiB MAX_PUT_BATCH_BYTES) must split across 2 requests.
+    let mut ids = Vec::new();
+    let mut sizes = BTreeMap::new();
+    for byte_val in [0u8, 1u8, 2u8] {
+        let data = vec![byte_val; 6 * 1024 * 1024];
+        let id = client_cas.put_blob(&data).await?;
+        let obj = ObjectId::Blob(id);
+        ids.push(obj);
+        sizes.insert(obj, u64::try_from(data.len())?);
+    }
+
+    let frames = encode_objects_as_frames(&client_cas, &ids, &sizes, ObjectEncoding::Raw).await?;
+    let resp = client.put_batch(&frames).await?;
+    assert_eq!(resp.stored.len(), 3);
+    assert_eq!(call_count.load(Ordering::Relaxed), 2);
+    {
+        let guard = batch_object_counts.lock().map_err(|_| "poisoned lock")?;
+        assert_eq!(*guard, vec![2, 1]);
+    }
+    for obj in &ids {
+        assert!(server_cas.has_object(obj).await?);
+    }
+
+    // 2. A single 17 MiB object (> MAX_PUT_BATCH_BYTES = 16 MiB) still uploads in its own batch.
+    call_count.store(0, Ordering::Relaxed);
+    let large_data = vec![3u8; MAX_PUT_BATCH_BYTES + 1024 * 1024];
+    let large_id = client_cas.put_blob(&large_data).await?;
+    let large_obj = ObjectId::Blob(large_id);
+    let large_sizes = BTreeMap::from([(large_obj, u64::try_from(large_data.len())?)]);
+    let large_frames =
+        encode_objects_as_frames(&client_cas, &[large_obj], &large_sizes, ObjectEncoding::Raw)
+            .await?;
+    let large_resp = client.put_batch(&large_frames).await?;
+    assert_eq!(large_resp.stored, vec![large_obj]);
+    assert_eq!(call_count.load(Ordering::Relaxed), 1);
+    assert_eq!(server_cas.get_blob(&large_id).await?, large_data);
+
+    // 3. Many tiny objects exceeding MAX_PUT_BATCH_FRAMES chunk cleanly across multiple requests.
+    call_count.store(0, Ordering::Relaxed);
+    let tiny_count = (MAX_PUT_BATCH_FRAMES / 3) + 25;
+    let mut tiny_ids = Vec::with_capacity(tiny_count);
+    let mut tiny_sizes = BTreeMap::new();
+    for idx in 0..tiny_count {
+        let data = format!("tiny-blob-{idx}").into_bytes();
+        let id = client_cas.put_blob(&data).await?;
+        let obj = ObjectId::Blob(id);
+        tiny_ids.push(obj);
+        tiny_sizes.insert(obj, u64::try_from(data.len())?);
+    }
+    let tiny_frames =
+        encode_objects_as_frames(&client_cas, &tiny_ids, &tiny_sizes, ObjectEncoding::Raw).await?;
+    let tiny_resp = client.put_batch(&tiny_frames).await?;
+    assert_eq!(tiny_resp.stored.len(), tiny_count);
+    assert!(call_count.load(Ordering::Relaxed) >= 2);
+    Ok(())
+}
+
+struct SparseSyncFixture {
+    root_tree: TreeId,
+    b_readme: BlobId,
+    b_lib: BlobId,
+    b_script: BlobId,
+    b_other: BlobId,
+    b_guide: BlobId,
+    docs_tree_id: TreeId,
+    other_tree_id: TreeId,
+}
+
+async fn seed_sparse_sync_fixture(
+    server_cas: &LocalNvmeCas,
+) -> Result<SparseSyncFixture, Box<dyn std::error::Error>> {
+    let b_readme = server_cas.put_blob(b"root readme").await?;
+    let b_lib = server_cas.put_blob(b"pub fn app() {}").await?;
+    let b_script = server_cas.put_blob(b"#!/bin/sh\necho app\n").await?;
+    let b_other = server_cas.put_blob(b"unrelated crate payload").await?;
+    let b_guide = server_cas.put_blob(b"unrelated docs guide").await?;
+
+    let snap = build_merkle_tree([
+        LeafEntry::new(
+            CanonicalPath::parse("README.md")?,
+            FileMode::Regular,
+            LeafKind::Blob {
+                id: b_readme,
+                size: 11,
+            },
+        )?,
+        LeafEntry::new(
+            CanonicalPath::parse("crates/app/src/lib.rs")?,
+            FileMode::Regular,
+            LeafKind::Blob {
+                id: b_lib,
+                size: 15,
+            },
+        )?,
+        LeafEntry::new(
+            CanonicalPath::parse("crates/app/run.sh")?,
+            FileMode::Executable,
+            LeafKind::Blob {
+                id: b_script,
+                size: 19,
+            },
+        )?,
+        LeafEntry::new(
+            CanonicalPath::parse("crates/other/secret.txt")?,
+            FileMode::Regular,
+            LeafKind::Blob {
+                id: b_other,
+                size: 23,
+            },
+        )?,
+        LeafEntry::new(
+            CanonicalPath::parse("docs/guide.md")?,
+            FileMode::Regular,
+            LeafKind::Blob {
+                id: b_guide,
+                size: 20,
+            },
+        )?,
+    ])?;
+    for tree in snap.trees.values() {
+        let _ = server_cas.put_tree(tree).await?;
+    }
+    let root_obj = server_cas.get_tree(&snap.root).await?;
+    let EntryKind::Tree { id: docs_tree_id } =
+        root_obj.get("docs").ok_or("missing docs tree")?.kind
+    else {
+        return Err("docs is not a tree".into());
+    };
+    let EntryKind::Tree { id: crates_tree_id } =
+        root_obj.get("crates").ok_or("missing crates tree")?.kind
+    else {
+        return Err("crates is not a tree".into());
+    };
+    let crates_tree = server_cas.get_tree(&crates_tree_id).await?;
+    let EntryKind::Tree { id: other_tree_id } = crates_tree
+        .get("other")
+        .ok_or("missing crates/other tree")?
+        .kind
+    else {
+        return Err("crates/other is not a tree".into());
+    };
+
+    Ok(SparseSyncFixture {
+        root_tree: snap.root,
+        b_readme,
+        b_lib,
+        b_script,
+        b_other,
+        b_guide,
+        docs_tree_id,
+        other_tree_id,
+    })
+}
+
+async fn start_sparse_recording_server(
+    server_cas: LocalNvmeCas,
+    requested_ids: Arc<Mutex<Vec<ObjectId>>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let srv_cas_has = server_cas.clone();
+    let app = Router::new()
+        .route(
+            "/v1/cas/has-many",
+            post(move |Json(req): Json<HasManyRequest>| {
+                let cas = srv_cas_has.clone();
+                async move {
+                    let flags = cas.has_many(&req.ids).await.unwrap_or_default();
+                    let mut present = Vec::new();
+                    let mut missing = Vec::new();
+                    for (id, ok) in req.ids.into_iter().zip(flags) {
+                        if ok {
+                            present.push(id);
+                        } else {
+                            missing.push(id);
+                        }
+                    }
+                    Json(HasManyResponse { present, missing })
+                }
+            }),
+        )
+        .route(
+            "/v1/cas/get-batch",
+            post(move |Json(req): Json<GetBatchRequest>| {
+                let cas = server_cas.clone();
+                let log = Arc::clone(&requested_ids);
+                async move {
+                    if let Ok(mut guard) = log.lock() {
+                        guard.extend_from_slice(&req.ids);
+                    }
+                    let mut sizes = BTreeMap::new();
+                    for &id in &req.ids {
+                        let len = match id {
+                            ObjectId::Blob(b) => {
+                                u64::try_from(cas.get_blob(&b).await.map_or(0, |v| v.len()))
+                                    .unwrap_or(0)
+                            }
+                            ObjectId::Tree(t) => u64::try_from(
+                                cas.get_tree(&t)
+                                    .await
+                                    .ok()
+                                    .and_then(|tr| tr.canonical_bytes().ok())
+                                    .map_or(0, |v| v.len()),
+                            )
+                            .unwrap_or(0),
+                        };
+                        sizes.insert(id, len);
+                    }
+                    let frames =
+                        encode_objects_as_frames(&cas, &req.ids, &sizes, req.preferred_encoding)
+                            .await
+                            .unwrap_or_default();
+                    Json(frames)
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{addr}"))
+}
+
+#[tokio::test]
+async fn sync_tree_from_server_with_sparse_prefixes_skips_unrelated_blobs_and_subtrees()
+-> TestResult {
+    let server_dir = tempfile::tempdir()?;
+    let server_cas = LocalNvmeCas::new(LocalCasConfig::new(server_dir.path()))?;
+    let requested_ids = Arc::new(Mutex::new(Vec::<ObjectId>::new()));
+    let fx = seed_sparse_sync_fixture(&server_cas).await?;
+    let server_url = start_sparse_recording_server(server_cas, Arc::clone(&requested_ids)).await?;
+
+    let client = DvalinClient::new(DvalinClientConfig::new(server_url))?;
+    let local_dir = tempfile::tempdir()?;
+    let local_cas = LocalNvmeCas::new(LocalCasConfig::new(local_dir.path()))?;
+    let repo = RepoId::parse("dvalin")?;
+    let sparse_prefixes = vec![CanonicalPath::parse("crates/app")?];
+    let mut events = Vec::new();
+
+    let downloaded = sync_tree_from_server(
+        &client,
+        &local_cas,
+        &repo,
+        fx.root_tree,
+        &sparse_prefixes,
+        &mut events,
+    )
+    .await?;
+    assert!(downloaded >= 2);
+
+    // Sparse blobs ARE downloaded.
+    assert!(local_cas.has_blob(&fx.b_lib).await?);
+    assert!(local_cas.has_blob(&fx.b_script).await?);
+
+    // Unrelated blobs and unrelated subdirectories are NOT downloaded or requested.
+    assert!(!local_cas.has_blob(&fx.b_readme).await?);
+    assert!(!local_cas.has_blob(&fx.b_other).await?);
+    assert!(!local_cas.has_blob(&fx.b_guide).await?);
+    assert!(
+        !local_cas
+            .has_object(&ObjectId::Tree(fx.docs_tree_id))
+            .await?
+    );
+    assert!(
+        !local_cas
+            .has_object(&ObjectId::Tree(fx.other_tree_id))
+            .await?
+    );
+
+    let fetched = requested_ids.lock().map_err(|_| "poisoned lock")?.clone();
+    for forbidden in [
+        ObjectId::Blob(fx.b_readme),
+        ObjectId::Blob(fx.b_other),
+        ObjectId::Blob(fx.b_guide),
+        ObjectId::Tree(fx.docs_tree_id),
+        ObjectId::Tree(fx.other_tree_id),
+    ] {
+        assert!(
+            !fetched.contains(&forbidden),
+            "sparse sync unexpectedly requested {forbidden}"
+        );
+    }
+    Ok(())
+}
+
+async fn seed_malicious_symlink_commit(
+    server_state: &MockServerState,
+    repo: &RepoId,
+    parent: ChangesetId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let evil_target = server_state.cas.put_blob(b"../../../etc/passwd").await?;
+    let mut bad_tree = Tree::new();
+    bad_tree.insert(TreeEntry::new(
+        "escape",
+        EntryKind::Symlink {
+            target: evil_target,
+        },
+        FileMode::Symlink,
+    )?)?;
+    let bad_tree_id = server_state.cas.put_tree(&bad_tree).await?;
+    let bad_cs = Changeset::from_body(ChangesetBody {
+        repo: repo.clone(),
+        parents: vec![parent],
+        tree: bad_tree_id,
+        author: ActorId::parse("user:bad")?,
+        timestamp_ms: 1_700_000_009_999,
+        message: "malicious symlink tree".to_owned(),
+        deltas: vec![PathDelta {
+            path: CanonicalPath::parse("escape")?,
+            kind: DeltaKind::Added,
+        }],
+        metadata: BTreeMap::new(),
+    })?;
+    let bad_cs_id = bad_cs.id;
+    {
+        let mut guard = server_state.inner.lock().map_err(|_| "poisoned lock")?;
+        let seq = WalSeq(guard.next_seq);
+        guard.next_seq += 1;
+        guard.changesets.insert(
+            bad_cs_id,
+            StoredChangeset {
+                seq,
+                changeset: bad_cs,
+            },
+        );
+    }
+    server_state.set_ref(
+        repo.clone(),
+        RefName::parse("refs/heads/main")?,
+        bad_cs_id,
+        2,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn atomic_workspace_refresh_preserves_existing_workspace_on_materialize_failure() -> TestResult
+{
+    let (server_url, server_state, _server_dir) = start_mock_server().await?;
+    let repo = RepoId::parse("dvalin")?;
+    let (cs1, _) = seed_initial_repo(&server_state, &repo).await?;
+
+    let client_dir = tempfile::tempdir()?;
+    let cwd = client_dir.path();
+    let app = CliApp::new(Some(cwd.to_path_buf()));
+    let token = mint_demo_token(&app, cwd, &server_state).await?;
+
+    let init_exec = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "--server",
+            &server_url,
+            "--token",
+            &token,
+            "init",
+            "--repo",
+            "dvalin",
+            "--actor",
+            "human:alice",
+            "--branch",
+            "refs/heads/main",
+        ])
+        .await?;
+    assert_eq!(init_exec.exit_code, CliExitCode::Success);
+
+    let co_exec = app
+        .run_args([
+            "dvalin",
+            "--json",
+            "checkout",
+            "--workspace-id",
+            "ws-atomic",
+        ])
+        .await?;
+    assert_eq!(co_exec.exit_code, CliExitCode::Success);
+    let ws_path = cwd.join(".dvalin/workspaces/ws-atomic");
+    assert_eq!(
+        fs::read_to_string(ws_path.join("README.md"))?,
+        "# Dvalin\nhello world\n"
+    );
+
+    seed_malicious_symlink_commit(&server_state, &repo, cs1).await?;
+
+    let sync_fail = app.run_args(["dvalin", "--json", "sync"]).await?;
+    assert_ne!(
+        sync_fail.exit_code,
+        CliExitCode::Success,
+        "sync against symlink-escape tree must fail"
+    );
+
+    // Previous workspace files, config, and status MUST remain completely intact!
+    assert_eq!(
+        fs::read_to_string(ws_path.join("README.md"))?,
+        "# Dvalin\nhello world\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_path.join("crates/app/src/lib.rs"))?,
+        "line1\nline2\nline3\n"
+    );
+    let cfg = WorkspaceConfig::load(&config_file_path(cwd))?;
+    assert_eq!(cfg.base_changeset, Some(cs1));
+
+    let status_after = app.run_args(["dvalin", "--json", "status"]).await?;
+    assert_eq!(status_after.exit_code, CliExitCode::Success);
+    let status_env: CliJsonEnvelope<dvalin_core::WorkspaceStatus> =
+        serde_json::from_str(status_after.stdout.trim())?;
+    let status_data = status_env.data.ok_or("missing status")?;
+    assert_eq!(status_data.base_changeset, cs1);
+    assert_eq!(status_data.dirty.len(), 0);
+
+    // No leftover staging or backup directories in .dvalin/workspaces.
+    for entry in fs::read_dir(cwd.join(".dvalin/workspaces"))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".dvalin-stage-") && !name.starts_with(".dvalin-bak-"),
+            "unexpected leftover temp dir `{name}`"
+        );
+    }
     Ok(())
 }

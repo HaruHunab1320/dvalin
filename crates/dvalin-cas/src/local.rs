@@ -1,10 +1,11 @@
 //! Local `NVMe` two-level hex-sharded `BLAKE3` + `zstd` CAS with bounded LRU hot cache.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use dvalin_core::{
@@ -18,6 +19,7 @@ use crate::error::{CasError, Result};
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 const DEFAULT_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const STREAM_VERIFY_BUF_BYTES: usize = 64 * 1024;
 
 /// Configuration for [`LocalNvmeCas`].
@@ -33,6 +35,8 @@ pub struct LocalCasConfig {
     pub max_cache_bytes: usize,
     /// Maximum uncompressed byte size of a single entry eligible for the hot cache.
     pub max_cache_entry_bytes: usize,
+    /// Maximum uncompressed byte size allowed when decompressing a `zstd` object.
+    pub max_decompressed_bytes: usize,
 }
 
 impl LocalCasConfig {
@@ -45,6 +49,7 @@ impl LocalCasConfig {
             strict_read_verify: true,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             max_cache_entry_bytes: DEFAULT_MAX_CACHE_ENTRY_BYTES,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
         }
     }
 }
@@ -185,8 +190,10 @@ impl LocalNvmeCas {
     ///
     /// # Errors
     ///
-    /// Returns [`CasError::HashMismatch`] if decompression fails due to payload corruption or the
-    /// digest does not match `id`, or [`CasError::Io`] on filesystem failure.
+    /// Returns [`CasError::Decompression`] if the decompressed payload exceeds
+    /// [`LocalCasConfig::max_decompressed_bytes`], [`CasError::HashMismatch`] if decompression fails
+    /// due to payload corruption or the digest does not match `id`, or [`CasError::Io`] on
+    /// filesystem failure.
     pub async fn put_compressed_object(
         &self,
         id: &ObjectId,
@@ -203,8 +210,9 @@ impl LocalNvmeCas {
     ///
     /// # Errors
     ///
-    /// Returns [`CasError::HashMismatch`] on digest or payload corruption, or [`CasError::Io`] on
-    /// filesystem failure.
+    /// Returns [`CasError::Decompression`] if the decompressed payload exceeds
+    /// [`LocalCasConfig::max_decompressed_bytes`], [`CasError::HashMismatch`] on digest or payload
+    /// corruption, or [`CasError::Io`] on filesystem failure.
     pub(crate) async fn put_compressed_object_verified(
         &self,
         id: &ObjectId,
@@ -214,15 +222,19 @@ impl LocalNvmeCas {
         let compressed = compressed_bytes.to_vec();
         let root_dir = self.inner.config.root_dir.clone();
         let tmp_dir = self.inner.tmp_dir.clone();
+        let max_bytes = self.inner.config.max_decompressed_bytes;
 
         let plain = run_blocking(move || {
-            let plain = decompress_and_verify(&id, &compressed, true)?;
+            let plain = decompress_and_verify(&id, &compressed, true, max_bytes)?;
             let target_path = shard_path_for(&root_dir, &id);
-            if target_path.try_exists()? {
-                verify_compressed_file_sync(&id, &target_path)?;
-            } else {
-                write_compressed_atomic_sync(&id, &compressed, &tmp_dir, &target_path)?;
+            if target_path.try_exists()? && touch_shard_mtime(&target_path)? {
+                match verify_compressed_file_sync(&id, &target_path) {
+                    Ok(()) => return Ok(plain),
+                    Err(CasError::NotFound { .. }) => {}
+                    Err(err) => return Err(err),
+                }
             }
+            write_compressed_atomic_sync(&id, &compressed, &tmp_dir, &target_path)?;
             Ok(plain)
         })
         .await?;
@@ -345,9 +357,12 @@ impl LocalNvmeCas {
 
         run_blocking(move || {
             let target_path = shard_path_for(&root_dir, &id);
-            if target_path.try_exists()? {
-                verify_compressed_file_sync(&id, &target_path)?;
-                return Ok(());
+            if target_path.try_exists()? && touch_shard_mtime(&target_path)? {
+                match verify_compressed_file_sync(&id, &target_path) {
+                    Ok(()) => return Ok(()),
+                    Err(CasError::NotFound { .. }) => {}
+                    Err(err) => return Err(err),
+                }
             }
 
             if let Some(parent) = target_path.parent() {
@@ -379,6 +394,7 @@ impl LocalNvmeCas {
 
         let target_path = self.shard_path(&id);
         let strict = self.inner.config.strict_read_verify;
+        let max_bytes = self.inner.config.max_decompressed_bytes;
 
         let plain = run_blocking(move || {
             let compressed = match fs::read(&target_path) {
@@ -389,7 +405,7 @@ impl LocalNvmeCas {
                 Err(err) => return Err(CasError::Io(err)),
             };
 
-            decompress_and_verify(&id, &compressed, strict)
+            decompress_and_verify(&id, &compressed, strict, max_bytes)
         })
         .await?;
 
@@ -443,9 +459,14 @@ impl CasStore for LocalNvmeCas {
 
     async fn has_object(&self, id: &ObjectId) -> dvalin_core::Result<bool> {
         let target_path = self.shard_path(id);
-        run_blocking(move || Ok(target_path.try_exists()?))
-            .await
-            .map_err(DvalinError::from)
+        run_blocking(move || {
+            if target_path.try_exists()? {
+                return touch_shard_mtime(&target_path);
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(DvalinError::from)
     }
 
     async fn has_many(&self, ids: &[ObjectId]) -> dvalin_core::Result<Vec<bool>> {
@@ -453,7 +474,12 @@ impl CasStore for LocalNvmeCas {
         run_blocking(move || {
             let mut present = Vec::with_capacity(paths.len());
             for path in paths {
-                present.push(path.try_exists()?);
+                let exists = if path.try_exists()? {
+                    touch_shard_mtime(&path)?
+                } else {
+                    false
+                };
+                present.push(exists);
             }
             Ok(present)
         })
@@ -522,12 +548,62 @@ fn persist_temp_file_sync(
     tmp_file.as_file().sync_all()?;
 
     match tmp_file.persist_noclobber(target_path) {
-        Ok(_file) => Ok(()),
+        Ok(file) => {
+            drop(file);
+            sync_parent_dir(target_path)
+        }
         Err(persist_err) if persist_err.error.kind() == io::ErrorKind::AlreadyExists => {
             drop(persist_err.file);
+            let _ = touch_shard_mtime(target_path)?;
             verify_compressed_file_sync(id, target_path)
         }
         Err(persist_err) => Err(CasError::Io(persist_err.error)),
+    }
+}
+
+fn sync_parent_dir(target_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match File::open(parent) {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                    ) => {}
+                Err(err) => return Err(CasError::Io(err)),
+            },
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) => {}
+            Err(err) => return Err(CasError::Io(err)),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = target_path;
+    Ok(())
+}
+
+fn touch_shard_mtime(path: &Path) -> Result<bool> {
+    let file = match OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => match File::open(path) {
+            Ok(ro_file) => ro_file,
+            Err(ro_err) if ro_err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(CasError::Io(err)),
+        },
+        Err(err) => return Err(CasError::Io(err)),
+    };
+    match file.set_modified(SystemTime::now()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CasError::Io(err)),
     }
 }
 
@@ -559,6 +635,7 @@ pub(crate) fn decompress_and_verify(
     expected: &ObjectId,
     compressed: &[u8],
     strict_verify: bool,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
     if compressed.is_empty() {
         return Err(if strict_verify {
@@ -571,18 +648,47 @@ pub(crate) fn decompress_and_verify(
         });
     }
 
-    let plain = match zstd::decode_all(compressed) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            if strict_verify && err.kind() != io::ErrorKind::OutOfMemory {
-                return Err(CasError::HashMismatch {
-                    expected: expected.to_hex(),
-                    actual: format!("corrupt-zstd:{err}"),
-                });
+    let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|err| {
+        if strict_verify && err.kind() != io::ErrorKind::OutOfMemory {
+            CasError::HashMismatch {
+                expected: expected.to_hex(),
+                actual: format!("corrupt-zstd:{err}"),
             }
-            return Err(CasError::Decompression(err.to_string()));
+        } else {
+            CasError::Decompression(err.to_string())
         }
-    };
+    })?;
+
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut limited = decoder.take(limit);
+    let mut plain = Vec::new();
+    let mut buf = vec![0u8; STREAM_VERIFY_BUF_BYTES];
+
+    loop {
+        match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if plain.len().saturating_add(n) > max_bytes {
+                    return Err(CasError::Decompression(format!(
+                        "decompressed payload exceeds max_decompressed_bytes ({max_bytes} bytes)"
+                    )));
+                }
+                plain.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => {
+                if strict_verify && err.kind() != io::ErrorKind::OutOfMemory {
+                    return Err(CasError::HashMismatch {
+                        expected: expected.to_hex(),
+                        actual: format!("corrupt-zstd:{err}"),
+                    });
+                }
+                return Err(CasError::Decompression(err.to_string()));
+            }
+        }
+    }
 
     if strict_verify {
         verify_plain_digest(expected, &plain)?;

@@ -16,7 +16,8 @@ pub mod keys;
 pub mod output;
 
 pub use client::{
-    DvalinClient, DvalinClientConfig, decode_frames_into_cas, encode_objects_as_frames,
+    DvalinClient, DvalinClientConfig, MAX_PUT_BATCH_BYTES, MAX_PUT_BATCH_FRAMES,
+    decode_frames_into_cas, encode_objects_as_frames,
 };
 pub use commands::{
     AuthCommand, AuthKeygenArgs, AuthKeygenOutput, AuthPubkeyArgs, AuthPubkeyOutput,
@@ -26,7 +27,7 @@ pub use commands::{
     QueryCommand, QueryDiffArgs, QueryHistoryArgs, QueryReadArgs, QueryTreeArgs, StatusArgs,
     SyncArgs, SyncOutput, WorkspaceCommand, WorkspaceCreateArgs, WorkspaceListOutput,
     WorkspacePruneArgs, WorkspacePruneOutput, WorkspaceSummary, format_conflicts_summary,
-    run_command,
+    run_command, sync_tree_from_server,
 };
 pub use error::{
     CliError, ConflictDetail, Result, api_error_code_to_exit_code, http_status_to_api_error_code,
