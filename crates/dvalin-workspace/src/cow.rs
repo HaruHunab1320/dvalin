@@ -1,18 +1,21 @@
 //! Cross-platform Copy-on-Write (`CoW`) cloning and portable `OverlayFS` whiteout scanning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 
 use dvalin_core::{
-    CanonicalPath, DirtyEntry, DirtyEntryKind, WorkspaceBackendKind, validate_segment,
+    CanonicalPath, DirtyEntry, DirtyEntryKind, MAX_PATH_BYTES, MAX_SEGMENT_BYTES, MAX_SYMLINK_HOPS,
+    WorkspaceBackendKind, validate_segment,
 };
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::error::WorkspaceError;
+
+const MAX_SYMLINK_QUEUE_STEPS: usize = 4096;
 
 /// Caller preference for selecting a Copy-on-Write workspace materialization backend.
 ///
@@ -912,4 +915,607 @@ fn escape_overlay_opt(path: &Path) -> String {
         escaped.push(ch);
     }
     escaped
+}
+
+/// Validates that every symbolic link inside `target_dir` resolves strictly within `root_dir`.
+///
+/// Walks `target_dir` without following symlinks and resolves every relative symlink chain
+/// iteratively up to [`MAX_SYMLINK_HOPS`] (`32`) hops against the canonicalized `root_dir`,
+/// allowing legitimate internal relative symlinks (such as `node_modules/.bin/tsc ->
+/// ../typescript/bin/tsc` or `packages/web/node_modules/foo ->
+/// ../../../node_modules/.pnpm/foo@1.0.0/node_modules/foo`) while rejecting empty/NUL targets,
+/// absolute paths, Windows drive prefixes, cycles, or any single-hop or multi-hop escape above
+/// `root_dir`.
+///
+/// If `target_dir` is staged outside `root_dir` (for example in a sibling cache directory),
+/// prefer [`validate_dir_symlink_containment_with_prefix`] when a workspace-relative mount prefix
+/// applies.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::SymlinkEscape`] if `target_dir` itself is a symlink, escaped
+/// `root_dir` via an intermediate symlink, or contains any unsafe or escaping symlink chain, or
+/// [`WorkspaceError::IoPath`] / [`WorkspaceError::Core`] if directory entries cannot be read or
+/// validated.
+pub fn validate_dir_symlink_containment(
+    target_dir: &Path,
+    root_dir: &Path,
+) -> Result<(), WorkspaceError> {
+    validate_dir_symlink_containment_with_prefix(target_dir, root_dir, None)
+}
+
+/// Validates symlink containment inside `target_dir` relative to `root_dir`, optionally anchoring
+/// staged external directories at `workspace_prefix`.
+///
+/// When `target_dir` resides inside `root_dir`, the workspace-relative prefix is derived from its
+/// canonical path under `root_dir` (and verified against `workspace_prefix` if supplied). When
+/// `target_dir` is a sibling staging directory outside `root_dir`, `workspace_prefix` establishes
+/// the directory's depth within the virtual workspace root so internal relative links pointing
+/// into sibling workspace paths can be bounds-checked without allowing escapes above `root_dir`.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::SymlinkEscape`] on any absolute, malformed, cyclic, or root-escaping
+/// symlink, or [`WorkspaceError::IoPath`] / [`WorkspaceError::Core`] on filesystem or path
+/// validation failures.
+pub fn validate_dir_symlink_containment_with_prefix(
+    target_dir: &Path,
+    root_dir: &Path,
+    workspace_prefix: Option<&CanonicalPath>,
+) -> Result<(), WorkspaceError> {
+    let root_meta = fs::metadata(root_dir)
+        .map_err(|err| WorkspaceError::io_path("stat containment root", root_dir, err))?;
+    if !root_meta.is_dir() {
+        return Err(WorkspaceError::IoPath {
+            operation: "stat containment root",
+            path: root_dir.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "containment root is not a directory",
+            ),
+        });
+    }
+    let canon_root = fs::canonicalize(root_dir)
+        .map_err(|err| WorkspaceError::io_path("canonicalize containment root", root_dir, err))?;
+
+    let target_meta = fs::symlink_metadata(target_dir)
+        .map_err(|err| WorkspaceError::io_path("stat target directory", target_dir, err))?;
+    if target_meta.file_type().is_symlink() {
+        let link_target = fs::read_link(target_dir)
+            .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
+        return Err(WorkspaceError::SymlinkEscape {
+            path: target_dir.display().to_string(),
+            target: link_target,
+            reason: "target mount directory itself must not be a symlink".to_owned(),
+        });
+    }
+    if !target_meta.is_dir() {
+        return Err(WorkspaceError::IoPath {
+            operation: "validate target directory",
+            path: target_dir.to_path_buf(),
+            source: std::io::Error::new(ErrorKind::InvalidInput, "target path is not a directory"),
+        });
+    }
+    let canon_target = fs::canonicalize(target_dir)
+        .map_err(|err| WorkspaceError::io_path("canonicalize target directory", target_dir, err))?;
+
+    let (base_segments, anchor) = resolve_containment_anchor(
+        target_dir,
+        root_dir,
+        &canon_target,
+        &canon_root,
+        workspace_prefix,
+    )?;
+
+    for entry_res in WalkDir::new(&canon_target).follow_links(false).min_depth(1) {
+        let entry = entry_res.map_err(|err| {
+            let path = err.path().unwrap_or(&canon_target).to_path_buf();
+            WorkspaceError::io_path("walk symlink containment dir", path, err.into())
+        })?;
+        let rel = entry
+            .path()
+            .strip_prefix(&canon_target)
+            .map_err(|_| WorkspaceError::IoPath {
+                operation: "strip containment target prefix",
+                path: entry.path().to_path_buf(),
+                source: std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "walked entry is outside target directory",
+                ),
+            })?;
+        let entry_segments = path_to_validated_segments(rel)?;
+
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+
+        let mut link_segments = base_segments.clone();
+        link_segments.extend(entry_segments);
+        let link_display = link_segments.join("/");
+
+        let raw_target = fs::read_link(entry.path())
+            .map_err(|err| WorkspaceError::io_path("read symlink target", entry.path(), err))?;
+        let target_str = raw_target
+            .to_str()
+            .ok_or_else(|| WorkspaceError::SymlinkEscape {
+                path: link_display.clone(),
+                target: raw_target.to_string_lossy().into_owned(),
+                reason: "symlink target is not valid UTF-8".to_owned(),
+            })?;
+
+        validate_disk_symlink_chain(&link_segments, &link_display, target_str, &anchor)?;
+    }
+
+    Ok(())
+}
+
+enum ContainmentAnchor<'a> {
+    RootTree(&'a Path),
+    StagedSubdir {
+        scan_root: &'a Path,
+        base_segments: Vec<String>,
+    },
+}
+
+fn resolve_containment_anchor<'a>(
+    raw_target_dir: &Path,
+    raw_root_dir: &Path,
+    canon_target: &'a Path,
+    canon_root: &'a Path,
+    workspace_prefix: Option<&CanonicalPath>,
+) -> Result<(Vec<String>, ContainmentAnchor<'a>), WorkspaceError> {
+    if (canon_target != canon_root || workspace_prefix.is_none())
+        && let Ok(rel) = canon_target.strip_prefix(canon_root)
+    {
+        let base_segments = path_to_validated_segments(rel)?;
+        if let Some(expected_prefix) = workspace_prefix {
+            let expected_segments: Vec<String> =
+                expected_prefix.segments().map(str::to_owned).collect();
+            if base_segments != expected_segments {
+                return Err(WorkspaceError::SymlinkEscape {
+                    path: raw_target_dir.display().to_string(),
+                    target: canon_target.display().to_string(),
+                    reason: format!(
+                        "resolved path `{}` does not match expected workspace prefix `{expected_prefix}`",
+                        base_segments.join("/")
+                    ),
+                });
+            }
+        }
+        return Ok((base_segments, ContainmentAnchor::RootTree(canon_root)));
+    }
+
+    let mut ancestor = raw_target_dir.parent();
+    while let Some(parent) = ancestor {
+        if let Ok(canon_parent) = fs::canonicalize(parent)
+            && canon_parent == canon_root
+        {
+            return Err(WorkspaceError::SymlinkEscape {
+                path: raw_target_dir.display().to_string(),
+                target: canon_target.display().to_string(),
+                reason: format!(
+                    "target directory `{}` escaped containment root `{}` via intermediate symlink",
+                    raw_target_dir.display(),
+                    raw_root_dir.display()
+                ),
+            });
+        }
+        ancestor = parent.parent();
+    }
+
+    let base_segments: Vec<String> = workspace_prefix.map_or_else(Vec::new, |prefix| {
+        prefix.segments().map(str::to_owned).collect()
+    });
+    Ok((
+        base_segments.clone(),
+        ContainmentAnchor::StagedSubdir {
+            scan_root: canon_target,
+            base_segments,
+        },
+    ))
+}
+
+fn path_to_validated_segments(rel: &Path) -> Result<Vec<String>, WorkspaceError> {
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                let seg = part
+                    .to_str()
+                    .ok_or_else(|| dvalin_core::DvalinError::InvalidPath {
+                        path: rel.to_string_lossy().into_owned(),
+                        reason: "non-UTF-8 path segment".to_owned(),
+                    })?;
+                validate_segment(seg)?;
+                segments.push(seg.to_owned());
+            }
+            other => {
+                return Err(dvalin_core::DvalinError::InvalidPath {
+                    path: rel.to_string_lossy().into_owned(),
+                    reason: format!("unexpected path component {other:?}"),
+                }
+                .into());
+            }
+        }
+    }
+    Ok(segments)
+}
+
+fn validate_raw_symlink_syntax(link_display: &str, raw_target: &str) -> Result<(), WorkspaceError> {
+    if raw_target.is_empty() {
+        return Err(WorkspaceError::SymlinkEscape {
+            path: link_display.to_owned(),
+            target: raw_target.to_owned(),
+            reason: "symlink target must not be empty".to_owned(),
+        });
+    }
+    if raw_target.len() > MAX_PATH_BYTES {
+        return Err(WorkspaceError::SymlinkEscape {
+            path: link_display.to_owned(),
+            target: raw_target.to_owned(),
+            reason: format!(
+                "symlink target exceeds {MAX_PATH_BYTES} bytes ({})",
+                raw_target.len()
+            ),
+        });
+    }
+    if raw_target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(WorkspaceError::SymlinkEscape {
+            path: link_display.to_owned(),
+            target: raw_target.to_owned(),
+            reason: "symlink target contains NUL or ASCII control characters".to_owned(),
+        });
+    }
+    if raw_target.starts_with('/') {
+        return Err(WorkspaceError::SymlinkEscape {
+            path: link_display.to_owned(),
+            target: raw_target.to_owned(),
+            reason: "symlink target must not be an absolute `/` path".to_owned(),
+        });
+    }
+    if raw_target.contains('\\') {
+        return Err(WorkspaceError::SymlinkEscape {
+            path: link_display.to_owned(),
+            target: raw_target.to_owned(),
+            reason: "symlink target must not contain backslashes (`\\`)".to_owned(),
+        });
+    }
+    let bytes = raw_target.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(WorkspaceError::SymlinkEscape {
+            path: link_display.to_owned(),
+            target: raw_target.to_owned(),
+            reason: "symlink target must not contain a Windows drive prefix".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn push_target_segments_front(queue: &mut VecDeque<String>, raw_target: &str) {
+    let segments: Vec<&str> = raw_target
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    for seg in segments.into_iter().rev() {
+        queue.push_front(seg.to_owned());
+    }
+}
+
+fn resolve_disk_candidate(resolved: &[String], anchor: &ContainmentAnchor<'_>) -> Option<PathBuf> {
+    match anchor {
+        ContainmentAnchor::RootTree(canon_root) => {
+            let mut candidate = canon_root.to_path_buf();
+            for seg in resolved {
+                candidate.push(seg);
+            }
+            Some(candidate)
+        }
+        ContainmentAnchor::StagedSubdir {
+            scan_root,
+            base_segments,
+        } => {
+            if resolved.len() > base_segments.len()
+                && resolved[..base_segments.len()] == base_segments[..]
+            {
+                let mut candidate = scan_root.to_path_buf();
+                for seg in &resolved[base_segments.len()..] {
+                    candidate.push(seg);
+                }
+                Some(candidate)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn validate_disk_symlink_chain(
+    link_segments: &[String],
+    link_display: &str,
+    raw_target: &str,
+    anchor: &ContainmentAnchor<'_>,
+) -> Result<(), WorkspaceError> {
+    validate_raw_symlink_syntax(link_display, raw_target)?;
+
+    let parent_len = link_segments.len().saturating_sub(1);
+    let mut resolved: Vec<String> = link_segments[..parent_len].to_vec();
+    let mut queue = VecDeque::new();
+    push_target_segments_front(&mut queue, raw_target);
+
+    let mut hops: usize = 0;
+    let mut steps: usize = 0;
+
+    while let Some(seg) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_SYMLINK_QUEUE_STEPS {
+            return Err(WorkspaceError::SymlinkEscape {
+                path: link_display.to_owned(),
+                target: raw_target.to_owned(),
+                reason: format!(
+                    "symlink chain from `{link_display}` exceeded {MAX_SYMLINK_QUEUE_STEPS} resolution steps"
+                ),
+            });
+        }
+
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if resolved.pop().is_none() {
+                return Err(WorkspaceError::SymlinkEscape {
+                    path: link_display.to_owned(),
+                    target: raw_target.to_owned(),
+                    reason: format!(
+                        "symlink chain from `{link_display}` escapes above workspace root"
+                    ),
+                });
+            }
+            continue;
+        }
+
+        if seg.len() > MAX_SEGMENT_BYTES {
+            return Err(WorkspaceError::SymlinkEscape {
+                path: link_display.to_owned(),
+                target: raw_target.to_owned(),
+                reason: format!("symlink target segment exceeds {MAX_SEGMENT_BYTES} bytes"),
+            });
+        }
+
+        resolved.push(seg);
+        if let Some(disk_path) = resolve_disk_candidate(&resolved, anchor) {
+            match fs::symlink_metadata(&disk_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(WorkspaceError::SymlinkEscape {
+                            path: link_display.to_owned(),
+                            target: raw_target.to_owned(),
+                            reason: format!(
+                                "symlink chain from `{link_display}` exceeded {MAX_SYMLINK_HOPS} hops (possible cycle)"
+                            ),
+                        });
+                    }
+                    let next_raw = fs::read_link(&disk_path).map_err(|err| {
+                        WorkspaceError::io_path("read chained symlink", &disk_path, err)
+                    })?;
+                    let next_str =
+                        next_raw
+                            .to_str()
+                            .ok_or_else(|| WorkspaceError::SymlinkEscape {
+                                path: link_display.to_owned(),
+                                target: next_raw.to_string_lossy().into_owned(),
+                                reason: "chained symlink target is not valid UTF-8".to_owned(),
+                            })?;
+                    validate_raw_symlink_syntax(link_display, next_str)?;
+                    let _ = resolved.pop();
+                    push_target_segments_front(&mut queue, next_str);
+                }
+                Ok(_) => {}
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(err) => {
+                    return Err(WorkspaceError::io_path(
+                        "stat resolved symlink component",
+                        &disk_path,
+                        err,
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Recursively ensures `root` and all non-symlink files and subdirectories beneath it have owner
+/// write permissions so read-only hydrated trees can always be destroyed without `PermissionDenied`.
+///
+/// Missing paths succeed idempotently. Symbolic links are never dereferenced or modified. On Unix,
+/// directories receive `0o700` owner bits and regular files receive `0o200` owner write bits.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::IoPath`] if directory entries cannot be listed or permissions cannot
+/// be updated.
+pub fn make_dir_tree_writable(root: &Path) -> Result<(), WorkspaceError> {
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(WorkspaceError::io_path("stat tree root", root, err)),
+    };
+
+    if root_meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !root_meta.is_dir() {
+        return set_entry_writable(root, &root_meta, false);
+    }
+
+    let mut pending_dirs = vec![root.to_path_buf()];
+    while let Some(dir) = pending_dirs.pop() {
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(WorkspaceError::io_path("stat directory", &dir, err)),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
+        set_entry_writable(&dir, &dir_meta, true)?;
+
+        let read_dir = fs::read_dir(&dir)
+            .map_err(|err| WorkspaceError::io_path("read directory for chmod", &dir, err))?;
+        for entry_res in read_dir {
+            let entry = entry_res
+                .map_err(|err| WorkspaceError::io_path("read directory entry", &dir, err))?;
+            let ft = entry
+                .file_type()
+                .map_err(|err| WorkspaceError::io_path("stat entry type", entry.path(), err))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let entry_path = entry.path();
+            if ft.is_dir() {
+                pending_dirs.push(entry_path);
+            } else if ft.is_file() {
+                let meta = fs::symlink_metadata(&entry_path)
+                    .map_err(|err| WorkspaceError::io_path("stat file", &entry_path, err))?;
+                set_entry_writable(&entry_path, &meta, false)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_entry_writable(
+    path: &Path,
+    meta: &fs::Metadata,
+    is_dir: bool,
+) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let required = if is_dir { 0o700 } else { 0o200 };
+    let current = meta.permissions().mode();
+    if current & required == required {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(current | required))
+        .map_err(|err| WorkspaceError::io_path("make entry writable", path, err))
+}
+
+#[cfg(not(unix))]
+fn set_entry_writable(
+    path: &Path,
+    meta: &fs::Metadata,
+    _is_dir: bool,
+) -> Result<(), WorkspaceError> {
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)
+            .map_err(|err| WorkspaceError::io_path("make entry writable", path, err))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_symlink_containment_allows_pnpm_relative_and_rejects_escapes() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let ws = tmp.path().join("ws");
+        let nm = ws.join("node_modules");
+        let pnpm_pkg = nm.join(".pnpm/foo@1.0.0/node_modules/foo");
+        let bin_dir = nm.join(".bin");
+        let pkg_nm = ws.join("packages/web/node_modules");
+        let pkg_bin = pkg_nm.join(".bin");
+        fs::create_dir_all(pnpm_pkg.join("bin"))?;
+        fs::create_dir_all(&bin_dir)?;
+        fs::create_dir_all(&pkg_bin)?;
+        fs::write(pnpm_pkg.join("bin/foo.sh"), b"#!/bin/sh\necho ok\n")?;
+        fs::create_dir_all(nm.join("typescript/bin"))?;
+        fs::write(nm.join("typescript/bin/tsc"), b"#!/bin/sh\necho tsc\n")?;
+
+        symlink("../typescript/bin/tsc", bin_dir.join("tsc"))?;
+        symlink(
+            "../../../node_modules/.pnpm/foo@1.0.0/node_modules/foo",
+            pkg_nm.join("foo"),
+        )?;
+        symlink("../foo/bin/foo.sh", pkg_bin.join("foo"))?;
+
+        validate_dir_symlink_containment(&nm, &ws)?;
+        validate_dir_symlink_containment(&pkg_nm, &ws)?;
+
+        let outside = tmp.path().join("outside-secret");
+        fs::write(&outside, b"secret")?;
+
+        // Absolute symlink target rejected.
+        symlink("/etc/passwd", bin_dir.join("abs_bad"))?;
+        assert!(matches!(
+            validate_dir_symlink_containment(&nm, &ws),
+            Err(WorkspaceError::SymlinkEscape { .. })
+        ));
+        fs::remove_file(bin_dir.join("abs_bad"))?;
+
+        // Relative escape above workspace root rejected.
+        symlink("../../outside-secret", nm.join("rel_bad"))?;
+        assert!(matches!(
+            validate_dir_symlink_containment(&nm, &ws),
+            Err(WorkspaceError::SymlinkEscape { .. })
+        ));
+        fs::remove_file(nm.join("rel_bad"))?;
+
+        // Multi-hop symlink chain escape rejected even when each individual link is lexically valid.
+        let deep = nm.join("a/b");
+        fs::create_dir_all(&deep)?;
+        symlink("../../..", deep.join("up"))?;
+        symlink("a/b/up/../outside-secret", nm.join("chain_bad"))?;
+        assert!(matches!(
+            validate_dir_symlink_containment(&nm, &ws),
+            Err(WorkspaceError::SymlinkEscape { .. })
+        ));
+        fs::remove_file(nm.join("chain_bad"))?;
+
+        // Symlink cycle rejected.
+        symlink("s2", nm.join("s1"))?;
+        symlink("s1", nm.join("s2"))?;
+        assert!(matches!(
+            validate_dir_symlink_containment(&nm, &ws),
+            Err(WorkspaceError::SymlinkEscape { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_dir_tree_writable_restores_readonly_dirs_and_files_for_cleanup() -> TestResult {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("ro-tree");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub)?;
+        let file = sub.join("data.txt");
+        fs::write(&file, b"immutable")?;
+        symlink("data.txt", sub.join("link"))?;
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555))?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555))?;
+
+        make_dir_tree_writable(&root)?;
+        fs::remove_dir_all(&root)?;
+        assert!(!root.exists());
+        Ok(())
+    }
 }

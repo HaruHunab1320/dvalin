@@ -17,6 +17,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::action_cache::{ActionCache, ActionKey, ActionResult, CacheTrustTier, ExecutionRecord};
+use crate::env_layer::{EnvLayerCache, EnvLayerError};
+use crate::graph::EnvLayerSpec;
 use crate::sandbox::{
     CancelController, CancelToken, Result, SandboxCommandSpec, SandboxConfig, SandboxOutput,
     SandboxRunner, WorkerError,
@@ -122,6 +124,12 @@ pub struct WorkerJob {
     pub extra_env: BTreeMap<String, String>,
     /// Optional job-specific timeout overriding [`WorkerPoolConfig::default_sandbox`].
     pub timeout: Option<Duration>,
+    /// Shared environment layers hydrated via [`EnvLayerCache`] prior to executing `command`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_layers: Vec<EnvLayerSpec>,
+    /// Trust tier (`Main` or `PullRequest`) isolating shared [`EnvLayerCache`] reads and writes.
+    #[serde(default)]
+    pub trust_tier: CacheTrustTier,
     /// Optional output-capture hook archiving declared outputs before workspace destruction.
     #[serde(skip)]
     pub capture_cache: Option<WorkerOutputCapture>,
@@ -137,6 +145,8 @@ impl PartialEq for WorkerJob {
             && self.env_allowlist == other.env_allowlist
             && self.extra_env == other.extra_env
             && self.timeout == other.timeout
+            && self.env_layers == other.env_layers
+            && self.trust_tier == other.trust_tier
     }
 }
 
@@ -161,6 +171,8 @@ impl WorkerJob {
             env_allowlist: Vec::new(),
             extra_env: BTreeMap::new(),
             timeout: None,
+            env_layers: Vec::new(),
+            trust_tier: CacheTrustTier::Main,
             capture_cache: None,
         }
     }
@@ -183,6 +195,20 @@ impl WorkerJob {
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets shared environment layers hydrated into the job workspace before execution.
+    #[must_use]
+    pub fn with_env_layers(mut self, env_layers: Vec<EnvLayerSpec>) -> Self {
+        self.env_layers = env_layers;
+        self
+    }
+
+    /// Sets the cache trust tier (`Main` or `PullRequest`) governing [`EnvLayerCache`] isolation.
+    #[must_use]
+    pub const fn with_trust_tier(mut self, trust_tier: CacheTrustTier) -> Self {
+        self.trust_tier = trust_tier;
         self
     }
 
@@ -346,6 +372,7 @@ struct WarmWorkerPoolInner {
     config: WorkerPoolConfig,
     cas: Arc<dyn CasStore>,
     workspaces: Arc<dyn WorkspaceProvider>,
+    env_layer_cache: Option<EnvLayerCache>,
     runner: SandboxRunner,
     semaphore: Arc<Semaphore>,
     event_tx: Mutex<Option<mpsc::Sender<WorkerEvent>>>,
@@ -396,6 +423,7 @@ impl WarmWorkerPool {
                 config,
                 cas,
                 workspaces,
+                env_layer_cache: None,
                 runner: SandboxRunner::new(),
                 semaphore,
                 event_tx: Mutex::new(None),
@@ -418,30 +446,33 @@ impl WarmWorkerPool {
         self
     }
 
+    /// Attaches a shared [`EnvLayerCache`] used to hydrate `WorkerJob::env_layers` prior to
+    /// running sandboxed job commands.
+    #[must_use]
+    pub fn with_env_layer_cache(self, cache: EnvLayerCache) -> Self {
+        let mut inner =
+            Arc::try_unwrap(self.inner).unwrap_or_else(|shared| clone_pool_inner(&shared));
+        inner.env_layer_cache = Some(cache);
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
     /// Replaces the [`SandboxRunner`] used by this pool (e.g., to customize stream capture caps).
     #[must_use]
     pub fn with_sandbox_runner(self, runner: SandboxRunner) -> Self {
-        let mut inner = Arc::try_unwrap(self.inner).unwrap_or_else(|shared| {
-            let existing_tx = match shared.event_tx.lock() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            };
-            WarmWorkerPoolInner {
-                config: shared.config.clone(),
-                cas: Arc::clone(&shared.cas),
-                workspaces: Arc::clone(&shared.workspaces),
-                runner: shared.runner.clone(),
-                semaphore: Arc::clone(&shared.semaphore),
-                event_tx: Mutex::new(existing_tx),
-                accepting: AtomicBool::new(shared.accepting.load(Ordering::Acquire)),
-                shutdown_cancel: shared.shutdown_cancel.clone(),
-                active_jobs_tx: Arc::clone(&shared.active_jobs_tx),
-            }
-        });
+        let mut inner =
+            Arc::try_unwrap(self.inner).unwrap_or_else(|shared| clone_pool_inner(&shared));
         inner.runner = runner;
         Self {
             inner: Arc::new(inner),
         }
+    }
+
+    /// Returns the attached shared [`EnvLayerCache`], if configured.
+    #[must_use]
+    pub fn env_layer_cache(&self) -> Option<&EnvLayerCache> {
+        self.inner.env_layer_cache.as_ref()
     }
 
     /// Returns the pool configuration.
@@ -626,25 +657,40 @@ impl WarmWorkerPool {
         })
         .await;
 
-        let sandbox_cfg = merge_sandbox_config(&self.inner.config.default_sandbox, &job);
-        let cmd_spec = SandboxCommandSpec::from_argv(
-            &job.command,
-            PathBuf::from(&handle.root_path),
-            sandbox_cfg,
-        );
+        let mut hydrated_mounts = Vec::new();
+        let run_result = match self
+            .hydrate_job_env_layers(
+                &job,
+                Path::new(&handle.root_path),
+                job_cancel.as_ref(),
+                Some(&pool_cancel),
+                &mut hydrated_mounts,
+            )
+            .await
+        {
+            Ok(()) => {
+                let sandbox_cfg = merge_sandbox_config(&self.inner.config.default_sandbox, &job);
+                let cmd_spec = SandboxCommandSpec::from_argv(
+                    &job.command,
+                    PathBuf::from(&handle.root_path),
+                    sandbox_cfg,
+                );
 
-        let run_result = match cmd_spec {
-            Ok(spec) => {
-                self.emit_event(WorkerEvent::JobStarted {
-                    job_id: job.job_id.clone(),
-                    target_name: job.target_name.clone(),
-                    workspace_id: workspace_id.clone(),
-                })
-                .await;
-                self.inner
-                    .runner
-                    .run_with_cancellations(&spec, job_cancel.as_ref(), Some(&pool_cancel))
-                    .await
+                match cmd_spec {
+                    Ok(spec) => {
+                        self.emit_event(WorkerEvent::JobStarted {
+                            job_id: job.job_id.clone(),
+                            target_name: job.target_name.clone(),
+                            workspace_id: workspace_id.clone(),
+                        })
+                        .await;
+                        self.inner
+                            .runner
+                            .run_with_cancellations(&spec, job_cancel.as_ref(), Some(&pool_cancel))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => Err(err),
         };
@@ -653,6 +699,10 @@ impl WarmWorkerPool {
         let (final_result, staged_opt) = self
             .finalize_run_with_capture(&job, run_result, staged_capture)
             .await;
+
+        if !hydrated_mounts.is_empty() {
+            make_mounts_writable_best_effort(&job.job_id, &hydrated_mounts).await;
+        }
 
         let workspace_cleaned = self
             .destroy_workspace_and_emit(&job.job_id, &workspace_id)
@@ -674,6 +724,46 @@ impl WarmWorkerPool {
         }
 
         Ok(res)
+    }
+
+    async fn hydrate_job_env_layers(
+        &self,
+        job: &WorkerJob,
+        job_ws_root: &Path,
+        job_cancel: Option<&CancelToken>,
+        pool_cancel: Option<&CancelToken>,
+        hydrated_mounts: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        if job.env_layers.is_empty() {
+            return Ok(());
+        }
+        let Some(cache) = self.inner.env_layer_cache.as_ref() else {
+            return Err(WorkerError::SandboxSetup(format!(
+                "job `{}` requested {} environment layer(s) but WarmWorkerPool has no EnvLayerCache configured",
+                job.job_id,
+                job.env_layers.len()
+            )));
+        };
+
+        for spec in &job.env_layers {
+            let stats = cache
+                .ensure_and_hydrate_cancellable(
+                    spec,
+                    &job.repo_id,
+                    job.tree_id,
+                    job.trust_tier,
+                    job_ws_root,
+                    &self.inner.config.default_sandbox,
+                    job_cancel,
+                    pool_cancel,
+                )
+                .await
+                .map_err(map_env_layer_error)?;
+            for mount_rel in stats.hydrated_mounts {
+                hydrated_mounts.push(job_ws_root.join(mount_rel));
+            }
+        }
+        Ok(())
     }
 
     async fn finalize_run_with_capture(
@@ -914,6 +1004,50 @@ impl WarmWorkerPool {
             tracing::debug!(error = %err, "worker event receiver dropped; dropping event");
         }
     }
+}
+
+fn clone_pool_inner(shared: &WarmWorkerPoolInner) -> WarmWorkerPoolInner {
+    let existing_tx = match shared.event_tx.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    WarmWorkerPoolInner {
+        config: shared.config.clone(),
+        cas: Arc::clone(&shared.cas),
+        workspaces: Arc::clone(&shared.workspaces),
+        env_layer_cache: shared.env_layer_cache.clone(),
+        runner: shared.runner.clone(),
+        semaphore: Arc::clone(&shared.semaphore),
+        event_tx: Mutex::new(existing_tx),
+        accepting: AtomicBool::new(shared.accepting.load(Ordering::Acquire)),
+        shutdown_cancel: shared.shutdown_cancel.clone(),
+        active_jobs_tx: Arc::clone(&shared.active_jobs_tx),
+    }
+}
+
+fn map_env_layer_error(err: EnvLayerError) -> WorkerError {
+    match err {
+        EnvLayerError::Worker(worker_err) => worker_err,
+        other => WorkerError::SandboxSetup(other.to_string()),
+    }
+}
+
+async fn make_mounts_writable_best_effort(job_id: &str, mounts: &[PathBuf]) {
+    let paths = mounts.to_vec();
+    let job_owned = job_id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in paths {
+            if let Err(err) = dvalin_workspace::make_dir_tree_writable(&path) {
+                tracing::warn!(
+                    job_id = %job_owned,
+                    mount = %path.display(),
+                    error = %err,
+                    "failed restoring write permissions on hydrated env layer mount before cleanup"
+                );
+            }
+        }
+    })
+    .await;
 }
 
 struct ActiveJobGuard {

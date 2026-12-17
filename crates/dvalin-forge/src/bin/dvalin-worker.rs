@@ -12,6 +12,7 @@ use std::time::Duration;
 use clap::Parser;
 use dvalin_cas::{LocalCasConfig, LocalNvmeCas};
 use dvalin_core::{CasStore, WorkspaceProvider};
+use dvalin_forge::env_layer::{DEFAULT_MAX_ENV_LAYER_BYTES, EnvLayerCache, EnvLayerCacheConfig};
 use dvalin_forge::{
     ActionCache, CoordinatorClient, CoordinatorClientConfig, DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_JOB_LEASE_SECS, DEFAULT_OPERATOR_ENV_CEILING, DEFAULT_WORKER_POLL_INTERVAL,
@@ -107,6 +108,10 @@ struct WorkerArgs {
     #[arg(long)]
     default_timeout_secs: Option<u64>,
 
+    /// Maximum combined disk budget in bytes for shared host environment layers.
+    #[arg(long)]
+    max_env_layer_bytes: Option<u64>,
+
     /// Emit machine-readable JSON startup/dispatch summary.
     #[arg(long)]
     json: bool,
@@ -127,6 +132,7 @@ struct WorkerStartupReport {
     cache_dir: PathBuf,
     workspaces_dir: PathBuf,
     concurrency: usize,
+    max_env_layer_bytes: u64,
     isolation: SandboxIsolation,
     require_isolation: bool,
     env_ceiling: Vec<String>,
@@ -291,6 +297,20 @@ fn resolve_env_ceiling(arg: Option<Vec<String>>) -> Vec<String> {
     sanitize_env_ceiling(&raw)
 }
 
+fn resolve_max_env_layer_bytes(arg: Option<u64>) -> Result<u64> {
+    match arg {
+        Some(value) => Ok(value),
+        None => match env::var("DVALIN_MAX_ENV_LAYER_BYTES") {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|err| {
+                ForgeError::InvalidGraph(format!(
+                    "invalid DVALIN_MAX_ENV_LAYER_BYTES `{raw}`: {err}"
+                ))
+            }),
+            _ => Ok(DEFAULT_MAX_ENV_LAYER_BYTES),
+        },
+    }
+}
+
 fn resolve_worker_id(arg: Option<&str>) -> String {
     if let Some(id) = resolve_opt_string(arg, "DVALIN_WORKER_ID") {
         return id;
@@ -362,44 +382,42 @@ async fn run_worker(args: WorkerArgs, token: Option<String>) -> Result<()> {
     );
     let action_cache = ActionCache::new(&cache_dir, Arc::clone(&cas))?;
 
-    let ws_config = LocalWorkspaceConfig::new(&cache_dir, &workspaces_dir);
-    let workspace_provider: Arc<dyn WorkspaceProvider> =
-        Arc::new(LocalWorkspaceProvider::new(ws_config));
-
-    let fallback_graph = match &config_path {
-        Some(path) => Some(Arc::new(TargetGraph::from_toml_file(path)?)),
-        None => None,
-    };
-    let targets_loaded = fallback_graph.as_ref().map_or(0, |g| g.targets().len());
-
+    let max_env_layer_bytes = resolve_max_env_layer_bytes(args.max_env_layer_bytes)?;
     let default_timeout = Duration::from_secs(
         args.default_timeout_secs
             .unwrap_or(DEFAULT_FALLBACK_TIMEOUT_SECS)
             .max(1),
     );
     let env_ceiling = resolve_env_ceiling(args.env_ceiling);
-    let sandbox_cfg = SandboxConfig::new(default_timeout)
-        .with_require_isolation(args.require_isolation)
-        .with_env_ceiling_allowlist(Some(env_ceiling.clone()))
-        .with_max_memory_bytes(args.max_memory_bytes)
-        .with_cpu_quota_percent(args.cpu_quota_percent);
+    let pool = build_worker_pool(
+        &cache_dir,
+        &workspaces_dir,
+        concurrency,
+        max_env_layer_bytes,
+        default_timeout,
+        &env_ceiling,
+        args.require_isolation,
+        args.max_memory_bytes,
+        args.cpu_quota_percent,
+        &cas,
+    )?;
 
-    let pool_cfg = WorkerPoolConfig::new(concurrency).with_default_sandbox(sandbox_cfg);
-    let pool = WarmWorkerPool::new(pool_cfg, Arc::clone(&cas), workspace_provider)?;
+    let fallback_graph = config_path
+        .as_deref()
+        .map(TargetGraph::from_toml_file)
+        .transpose()?
+        .map(Arc::new);
+    let targets_loaded = fallback_graph.as_ref().map_or(0, |g| g.targets().len());
 
-    let worker_id = resolve_worker_id(args.worker_id.as_deref());
-    let poll_interval = args
-        .poll_interval_ms
-        .map_or(DEFAULT_WORKER_POLL_INTERVAL, Duration::from_millis);
-    let lease_secs = args.lease_secs.unwrap_or(DEFAULT_JOB_LEASE_SECS).max(1);
     let dispatcher = build_dispatcher(
         server_url.as_deref(),
         queue_dir.as_deref(),
         ca_cert,
         token,
-        &worker_id,
-        poll_interval,
-        lease_secs,
+        &resolve_worker_id(args.worker_id.as_deref()),
+        args.poll_interval_ms
+            .map_or(DEFAULT_WORKER_POLL_INTERVAL, Duration::from_millis),
+        args.lease_secs.unwrap_or(DEFAULT_JOB_LEASE_SECS).max(1),
         fallback_graph,
         default_timeout,
         &cas,
@@ -413,6 +431,7 @@ async fn run_worker(args: WorkerArgs, token: Option<String>) -> Result<()> {
         cache_dir,
         workspaces_dir,
         concurrency: pool.config().concurrency,
+        max_env_layer_bytes,
         isolation: pool.config().default_sandbox.isolation,
         require_isolation: pool.config().default_sandbox.require_isolation,
         env_ceiling,
@@ -430,6 +449,39 @@ async fn run_worker(args: WorkerArgs, token: Option<String>) -> Result<()> {
     .await?;
     pool.shutdown().await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worker_pool(
+    cache_dir: &std::path::Path,
+    workspaces_dir: &std::path::Path,
+    concurrency: usize,
+    max_env_layer_bytes: u64,
+    default_timeout: Duration,
+    env_ceiling: &[String],
+    require_isolation: bool,
+    max_memory_bytes: Option<u64>,
+    cpu_quota_percent: Option<u32>,
+    cas: &Arc<dyn CasStore>,
+) -> Result<WarmWorkerPool> {
+    let ws_config = LocalWorkspaceConfig::new(cache_dir, workspaces_dir);
+    let workspace_provider: Arc<dyn WorkspaceProvider> =
+        Arc::new(LocalWorkspaceProvider::new(ws_config));
+    let env_layer_cache = EnvLayerCache::new(
+        EnvLayerCacheConfig::new(cache_dir).with_max_env_layer_bytes(max_env_layer_bytes),
+        Arc::clone(cas),
+        Arc::clone(&workspace_provider),
+    )?;
+    let sandbox_cfg = SandboxConfig::new(default_timeout)
+        .with_require_isolation(require_isolation)
+        .with_env_ceiling_allowlist(Some(env_ceiling.to_vec()))
+        .with_max_memory_bytes(max_memory_bytes)
+        .with_cpu_quota_percent(cpu_quota_percent);
+    let pool_cfg = WorkerPoolConfig::new(concurrency).with_default_sandbox(sandbox_cfg);
+    Ok(
+        WarmWorkerPool::new(pool_cfg, Arc::clone(cas), workspace_provider)?
+            .with_env_layer_cache(env_layer_cache),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,9 +568,10 @@ fn emit_report(report: &WorkerStartupReport, json: bool) -> Result<()> {
     } else {
         let job_count = report.reports.as_ref().map_or(0, Vec::len);
         println!(
-            "dvalin-worker {} ready (concurrency={}, isolation={:?}, require_isolation={}, targets_loaded={}, jobs_processed={})",
+            "dvalin-worker {} ready (concurrency={}, max_env_layer_bytes={}, isolation={:?}, require_isolation={}, targets_loaded={}, jobs_processed={})",
             report.version,
             report.concurrency,
+            report.max_env_layer_bytes,
             report.isolation,
             report.require_isolation,
             report.targets_loaded,
