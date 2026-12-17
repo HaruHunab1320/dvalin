@@ -1,7 +1,8 @@
 //! Git-to-Dvalin history importer backed by `git fast-export`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,11 +11,26 @@ use dvalin_core::{
     FileMode, LeafEntry, LeafKind, MAX_PATH_BYTES, MerkleTreeSnapshot, MetadataStore, RefName,
     RepoId, TreeId, build_merkle_tree, diff_trees, validate_symlink_target,
 };
-use tokio::process::Command;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{Child, ChildStderr, Command};
 
 use crate::error::{GitBridgeError, Result};
 
 const MAX_ACTOR_ID_BYTES: usize = 256;
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
+
+/// Policy controlling how `git fast-export` gitlink (`160000` submodule) entries are handled.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SubmodulePolicy {
+    /// Reject `160000` gitlink entries with [`GitBridgeError::UnsupportedFileMode`].
+    #[default]
+    Reject,
+    /// Skip `160000` gitlink entries (clearing any prior file at that path) and import the rest.
+    Skip,
+    /// Record a canonical regular-file marker blob (`submodule-commit:<oid>\n`) at that path.
+    RecordMarker,
+}
 
 /// Configuration for importing a Git repository into Dvalin via [`GitImporter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,11 +47,13 @@ pub struct GitImportConfig {
     pub full_tree: bool,
     /// Explicit ref update timestamp in milliseconds since Unix epoch (`None` uses wall clock).
     pub ref_updated_at_ms: Option<i64>,
+    /// Policy controlling how Git `160000` gitlink (submodule) entries are handled.
+    pub submodule_policy: SubmodulePolicy,
 }
 
 impl GitImportConfig {
     /// Creates a [`GitImportConfig`] for `repo` and `source_repo` importing all refs with
-    /// `--full-tree` enabled.
+    /// `--full-tree` enabled and [`SubmodulePolicy::Reject`].
     #[must_use]
     pub fn new(repo: RepoId, source_repo: impl Into<PathBuf>) -> Self {
         Self {
@@ -45,6 +63,7 @@ impl GitImportConfig {
             max_commits: None,
             full_tree: true,
             ref_updated_at_ms: None,
+            submodule_policy: SubmodulePolicy::default(),
         }
     }
 
@@ -73,6 +92,13 @@ impl GitImportConfig {
     #[must_use]
     pub const fn with_ref_updated_at_ms(mut self, updated_at_ms: Option<i64>) -> Self {
         self.ref_updated_at_ms = updated_at_ms;
+        self
+    }
+
+    /// Configures how Git `160000` submodule entries are handled during import.
+    #[must_use]
+    pub const fn with_submodule_policy(mut self, submodule_policy: SubmodulePolicy) -> Self {
+        self.submodule_policy = submodule_policy;
         self
     }
 }
@@ -131,15 +157,16 @@ impl GitImporter {
         Self { cas, metadata }
     }
 
-    /// Imports commits, trees, blobs, and refs from `config.source_repo` using
-    /// `git -c core.quotepath=false fast-export`.
+    /// Imports commits, trees, blobs, and refs from `config.source_repo` by streaming
+    /// `git -c core.quotepath=false fast-export` incrementally without buffering the entire stream.
     ///
     /// # Errors
     ///
     /// Returns [`GitBridgeError::InvalidConfig`] if configuration contains invalid rev args,
     /// [`GitBridgeError::GitCommand`] if `git fast-export` fails,
     /// [`GitBridgeError::FastExportParse`] on malformed stream output,
-    /// [`GitBridgeError::UnsupportedFileMode`] for unsupported modes (such as `160000`),
+    /// [`GitBridgeError::UnsupportedFileMode`] for unsupported modes (such as `160000` under
+    /// [`SubmodulePolicy::Reject`]),
     /// [`GitBridgeError::Core`] on path/symlink/Merkle/storage validation failures, or
     /// [`GitBridgeError::RefConflict`] if a concurrent writer moves a ref during import.
     pub async fn import(&self, config: &GitImportConfig) -> Result<ImportReport> {
@@ -148,10 +175,27 @@ impl GitImporter {
             return Ok(ImportReport::default());
         }
 
-        let stream = run_git_fast_export(config).await?;
         let git_head = resolve_git_head_info(&config.source_repo).await;
-        self.import_stream_with_context(config, &stream, Some(&config.source_repo), git_head)
-            .await
+        let mut child = spawn_git_fast_export(config)?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            GitBridgeError::Io(std::io::Error::other(
+                "git fast-export child missing piped stdout",
+            ))
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            GitBridgeError::Io(std::io::Error::other(
+                "git fast-export child missing piped stderr",
+            ))
+        })?;
+
+        let stderr_task = tokio::spawn(drain_bounded_stderr(stderr, MAX_CAPTURED_STDERR_BYTES));
+        let reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, stdout);
+        let stream_res = self
+            .parse_stream_with_context(config, reader, Some(&config.source_repo))
+            .await;
+
+        let state = finish_fast_export_child(stream_res, &mut child, stderr_task).await?;
+        self.finalize_import_report(config, state, &git_head).await
     }
 
     /// Imports a raw `git fast-export` byte stream into `config.repo`.
@@ -172,25 +216,25 @@ impl GitImporter {
         if config.max_commits == Some(0) {
             return Ok(ImportReport::default());
         }
-        self.import_stream_with_context(config, stream, None, GitHeadInfo::default())
+        let reader = BufReader::new(stream);
+        let state = self.parse_stream_with_context(config, reader, None).await?;
+        self.finalize_import_report(config, state, &GitHeadInfo::default())
             .await
     }
 
-    async fn import_stream_with_context(
+    async fn parse_stream_with_context<'a, R>(
         &self,
         config: &GitImportConfig,
-        stream: &[u8],
-        source_repo: Option<&Path>,
-        git_head: GitHeadInfo,
-    ) -> Result<ImportReport> {
+        reader: R,
+        source_repo: Option<&'a Path>,
+    ) -> Result<ImportState<'a>>
+    where
+        R: AsyncBufRead + Unpin,
+    {
         let mut state = ImportState::new(source_repo);
-        let mut cursor = FastExportCursor::new(stream);
+        let mut stream_reader = FastExportStreamReader::new(reader);
 
-        while !cursor.is_eof() {
-            cursor.skip_blank_lines();
-            let Some(line) = cursor.read_line()? else {
-                break;
-            };
+        while let Some(line) = stream_reader.read_line().await? {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -198,27 +242,37 @@ impl GitImporter {
                 break;
             }
             if line == "blob" {
-                self.parse_and_store_blob(&mut cursor, &mut state).await?;
+                self.parse_and_store_blob(&mut stream_reader, &mut state)
+                    .await?;
             } else if let Some(ref_raw) = line.strip_prefix("commit ") {
-                self.parse_and_store_commit(&mut cursor, config, ref_raw, &mut state)
+                self.parse_and_store_commit(&mut stream_reader, config, ref_raw, &mut state)
                     .await?;
             } else if let Some(ref_raw) = line.strip_prefix("reset ") {
-                parse_reset(&mut cursor, ref_raw, &mut state)?;
+                parse_reset(&mut stream_reader, ref_raw, &mut state).await?;
             } else if let Some(tag_raw) = line.strip_prefix("tag ") {
-                parse_tag(&mut cursor, tag_raw, &mut state)?;
-            } else if !is_ignorable_directive(line) {
+                parse_tag(&mut stream_reader, tag_raw, &mut state).await?;
+            } else if !is_ignorable_directive(&line) {
                 return Err(GitBridgeError::FastExportParse {
-                    line: cursor.line(),
+                    line: stream_reader.line(),
                     reason: format!("unexpected fast-export command `{line}`"),
                 });
             }
         }
 
+        Ok(state)
+    }
+
+    async fn finalize_import_report(
+        &self,
+        config: &GitImportConfig,
+        state: ImportState<'_>,
+        git_head: &GitHeadInfo,
+    ) -> Result<ImportReport> {
         let updated_at_ms = config.ref_updated_at_ms.unwrap_or_else(current_epoch_ms);
         self.commit_imported_refs(&config.repo, &state.ref_targets, updated_at_ms)
             .await?;
 
-        let head_changeset = resolve_report_head(&state, &git_head);
+        let head_changeset = resolve_report_head(&state, git_head);
 
         Ok(ImportReport {
             commits_imported: state.commits_imported,
@@ -231,35 +285,37 @@ impl GitImporter {
         })
     }
 
-    async fn parse_and_store_blob(
+    async fn parse_and_store_blob<R: AsyncBufRead + Unpin>(
         &self,
-        cursor: &mut FastExportCursor<'_>,
+        reader: &mut FastExportStreamReader<R>,
         state: &mut ImportState<'_>,
     ) -> Result<()> {
         let mut mark: Option<u64> = None;
         let mut original_oid: Option<String> = None;
-        let payload: &[u8];
+        let payload: Vec<u8>;
 
         loop {
-            let line = cursor.read_required_line("expected blob header or data")?;
+            let line = reader
+                .read_required_line("expected blob header or data")
+                .await?;
             if let Some(mark_raw) = line.strip_prefix("mark :") {
-                mark = Some(parse_mark_number(mark_raw, cursor.line())?);
+                mark = Some(parse_mark_number(mark_raw, reader.line())?);
             } else if let Some(oid_raw) = line.strip_prefix("original-oid ") {
                 original_oid = Some(oid_raw.trim().to_owned());
             } else if let Some(len_raw) = line.strip_prefix("data ") {
-                let byte_len = parse_data_len(len_raw, cursor.line())?;
-                payload = cursor.read_exact_bytes(byte_len)?;
-                cursor.consume_optional_lf();
+                let byte_len = parse_data_len(len_raw, reader.line())?;
+                payload = reader.read_exact_bytes(byte_len).await?;
+                reader.consume_optional_lf().await?;
                 break;
             } else {
                 return Err(GitBridgeError::FastExportParse {
-                    line: cursor.line(),
+                    line: reader.line(),
                     reason: format!("unexpected directive inside blob: `{line}`"),
                 });
             }
         }
 
-        let stored = self.persist_blob(payload, state).await?;
+        let stored = self.persist_blob(&payload, state).await?;
         if let Some(mark_id) = mark {
             state.blobs_by_mark.insert(mark_id, stored.clone());
         }
@@ -269,16 +325,16 @@ impl GitImporter {
         Ok(())
     }
 
-    async fn parse_and_store_commit(
+    async fn parse_and_store_commit<R: AsyncBufRead + Unpin>(
         &self,
-        cursor: &mut FastExportCursor<'_>,
+        reader: &mut FastExportStreamReader<R>,
         config: &GitImportConfig,
         ref_raw: &str,
         state: &mut ImportState<'_>,
     ) -> Result<()> {
         let ref_name = RefName::parse(ref_raw.trim())?;
-        let header = parse_commit_header(cursor)?;
-        let body = self.parse_commit_body(cursor, state).await?;
+        let header = parse_commit_header(reader).await?;
+        let body = self.parse_commit_body(reader, config, state).await?;
 
         let (parents, primary_parent) = resolve_commit_parents(
             &ref_name,
@@ -286,18 +342,18 @@ impl GitImporter {
             &body.merge_refishes,
             body.has_deleteall,
             state,
-            cursor.line(),
+            reader.line(),
         )?;
 
-        let mut leaves = if body.has_deleteall {
-            BTreeMap::new()
+        let (mut leaves, mut skipped_submodules) = if body.has_deleteall {
+            (BTreeMap::new(), HashSet::new())
         } else if let Some(ref parent) = primary_parent {
-            parent.leaves.clone()
+            (parent.leaves.clone(), parent.skipped_submodules.clone())
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), HashSet::new())
         };
 
-        self.apply_file_ops(&body.file_ops, &mut leaves, state)
+        self.apply_file_ops(&body.file_ops, &mut leaves, &mut skipped_submodules, state)
             .await?;
 
         let snapshot = build_merkle_tree(leaves.values().cloned())?;
@@ -330,14 +386,16 @@ impl GitImporter {
             header.original_oid,
             changeset.id,
             leaves,
+            skipped_submodules,
             snapshot,
         );
         Ok(())
     }
 
-    async fn parse_commit_body(
+    async fn parse_commit_body<R: AsyncBufRead + Unpin>(
         &self,
-        cursor: &mut FastExportCursor<'_>,
+        reader: &mut FastExportStreamReader<R>,
+        config: &GitImportConfig,
         state: &mut ImportState<'_>,
     ) -> Result<ParsedCommitBody> {
         let mut from_refish = None;
@@ -347,24 +405,25 @@ impl GitImporter {
         let mut parsed_any_subcommand = false;
 
         loop {
-            if cursor.is_eof() {
-                break;
-            }
-            if cursor.peek_byte() == Some(b'\n') {
-                if parsed_any_subcommand || !cursor.next_line_after_lf_is_commit_subcommand() {
-                    cursor.consume_optional_lf();
+            if reader.peek_byte().await? == Some(b'\n') {
+                if parsed_any_subcommand
+                    || !reader.next_line_after_lf_is_commit_subcommand().await?
+                {
+                    reader.consume_optional_lf().await?;
                     break;
                 }
-                cursor.consume_optional_lf();
+                reader.consume_optional_lf().await?;
             }
 
-            let Some(peek) = cursor.peek_line()? else {
+            let Some(peek) = reader.peek_line().await? else {
                 break;
             };
             if peek.is_empty() || !is_commit_subcommand(peek) {
                 break;
             }
-            let line = cursor.read_required_line("expected commit subcommand")?;
+            let line = reader
+                .read_required_line("expected commit subcommand")
+                .await?;
             parsed_any_subcommand = true;
 
             if let Some(refish) = line.strip_prefix("from ") {
@@ -375,20 +434,20 @@ impl GitImporter {
                 has_deleteall = true;
                 file_ops.push(ParsedFileOp::DeleteAll);
             } else if let Some(rest) = line.strip_prefix("M ") {
-                let op = self.parse_modify_op(cursor, rest, state).await?;
+                let op = self.parse_modify_op(reader, config, rest, state).await?;
                 file_ops.push(op);
             } else if let Some(rest) = line.strip_prefix("D ") {
-                let path = parse_canonical_path_only(rest, cursor.line())?;
+                let path = parse_canonical_path_only(rest, reader.line())?;
                 file_ops.push(ParsedFileOp::Delete(path));
             } else if let Some(rest) = line.strip_prefix("C ") {
-                let (src, dst) = parse_two_canonical_paths(rest, cursor.line())?;
+                let (src, dst) = parse_two_canonical_paths(rest, reader.line())?;
                 file_ops.push(ParsedFileOp::Copy { src, dst });
             } else if let Some(rest) = line.strip_prefix("R ") {
-                let (src, dst) = parse_two_canonical_paths(rest, cursor.line())?;
+                let (src, dst) = parse_two_canonical_paths(rest, reader.line())?;
                 file_ops.push(ParsedFileOp::Rename { src, dst });
             } else if line.starts_with("N ") {
                 return Err(GitBridgeError::FastExportParse {
-                    line: cursor.line(),
+                    line: reader.line(),
                     reason: "unsupported fast-import note command `N` inside commit".to_owned(),
                 });
             }
@@ -402,13 +461,14 @@ impl GitImporter {
         })
     }
 
-    async fn parse_modify_op(
+    async fn parse_modify_op<R: AsyncBufRead + Unpin>(
         &self,
-        cursor: &mut FastExportCursor<'_>,
+        reader: &mut FastExportStreamReader<R>,
+        config: &GitImportConfig,
         rest: &str,
         state: &mut ImportState<'_>,
     ) -> Result<ParsedFileOp> {
-        let err_line = cursor.line();
+        let err_line = reader.line();
         let mut parts = rest.splitn(3, ' ');
         let mode_raw = parts
             .next()
@@ -430,20 +490,36 @@ impl GitImporter {
             })?;
 
         let path = parse_canonical_path_only(path_raw, err_line)?;
-        let mode = parse_git_file_mode(mode_raw, &path)?;
+        let mode = match parse_git_file_mode(mode_raw, &path)? {
+            ParsedGitMode::File(file_mode) => file_mode,
+            ParsedGitMode::Submodule => {
+                return self
+                    .handle_submodule_modify(
+                        config.submodule_policy,
+                        dataref_raw,
+                        path,
+                        err_line,
+                        state,
+                    )
+                    .await;
+            }
+        };
 
         let blob = if dataref_raw == "inline" {
-            let data_line = cursor.read_required_line("expected `data <N>` for inline `M`")?;
+            let data_line = reader
+                .read_required_line("expected `data <N>` for inline `M`")
+                .await?;
             let len_raw =
                 data_line
                     .strip_prefix("data ")
                     .ok_or_else(|| GitBridgeError::FastExportParse {
-                        line: cursor.line(),
+                        line: reader.line(),
                         reason: format!("expected `data <N>` after inline `M`, got `{data_line}`"),
                     })?;
-            let byte_len = parse_data_len(len_raw, cursor.line())?;
-            let payload = cursor.read_exact_bytes(byte_len)?;
-            BlobSource::Stored(self.persist_blob(payload, state).await?)
+            let byte_len = parse_data_len(len_raw, reader.line())?;
+            let payload = reader.read_exact_bytes(byte_len).await?;
+            reader.consume_optional_lf().await?;
+            BlobSource::Stored(self.persist_blob(&payload, state).await?)
         } else {
             BlobSource::Ref(dataref_raw.to_owned())
         };
@@ -451,29 +527,84 @@ impl GitImporter {
         Ok(ParsedFileOp::Modify { mode, blob, path })
     }
 
+    async fn handle_submodule_modify(
+        &self,
+        policy: SubmodulePolicy,
+        dataref_raw: &str,
+        path: CanonicalPath,
+        err_line: usize,
+        state: &mut ImportState<'_>,
+    ) -> Result<ParsedFileOp> {
+        let oid = dataref_raw.trim();
+        match policy {
+            SubmodulePolicy::Reject => Err(GitBridgeError::UnsupportedFileMode {
+                mode: "160000".to_owned(),
+                path: path.to_string(),
+            }),
+            SubmodulePolicy::Skip => {
+                if oid == "inline" {
+                    return Err(GitBridgeError::FastExportParse {
+                        line: err_line,
+                        reason: "gitlink `160000` directive cannot use `inline` data".to_owned(),
+                    });
+                }
+                Ok(ParsedFileOp::SkipSubmodule(path))
+            }
+            SubmodulePolicy::RecordMarker => {
+                if oid.is_empty() || oid == "inline" {
+                    return Err(GitBridgeError::FastExportParse {
+                        line: err_line,
+                        reason: format!(
+                            "invalid gitlink `160000` commit reference `{dataref_raw}`"
+                        ),
+                    });
+                }
+                let marker = format!("submodule-commit:{oid}\n");
+                let stored = self.persist_blob(marker.as_bytes(), state).await?;
+                Ok(ParsedFileOp::Modify {
+                    mode: FileMode::Regular,
+                    blob: BlobSource::Stored(stored),
+                    path,
+                })
+            }
+        }
+    }
+
     async fn apply_file_ops(
         &self,
         ops: &[ParsedFileOp],
         leaves: &mut BTreeMap<CanonicalPath, LeafEntry>,
+        skipped_submodules: &mut HashSet<CanonicalPath>,
         state: &mut ImportState<'_>,
     ) -> Result<()> {
         for op in ops {
             match op {
-                ParsedFileOp::DeleteAll => leaves.clear(),
+                ParsedFileOp::DeleteAll => {
+                    leaves.clear();
+                    skipped_submodules.clear();
+                }
                 ParsedFileOp::Delete(path) => {
                     if leaves.remove(path).is_none() {
                         leaves.retain(|candidate, _| !candidate.starts_with_prefix(path));
                     }
+                    remove_skipped_submodules_at_or_under(skipped_submodules, path);
+                }
+                ParsedFileOp::SkipSubmodule(path) => {
+                    remove_path_or_conflicting(leaves, path);
+                    remove_skipped_submodules_conflicting(skipped_submodules, path);
+                    skipped_submodules.insert(path.clone());
                 }
                 ParsedFileOp::Copy { src, dst } => {
-                    apply_copy_or_rename(leaves, src, dst, false)?;
+                    apply_copy_or_rename(leaves, skipped_submodules, src, dst, false)?;
                 }
                 ParsedFileOp::Rename { src, dst } => {
-                    apply_copy_or_rename(leaves, src, dst, true)?;
+                    apply_copy_or_rename(leaves, skipped_submodules, src, dst, true)?;
                 }
                 ParsedFileOp::Modify { mode, blob, path } => {
                     let stored = self.resolve_blob_source(blob, state).await?;
                     clear_conflicting_paths(leaves, path);
+                    remove_skipped_submodules_conflicting(skipped_submodules, path);
+                    skipped_submodules.remove(path);
                     let leaf = self.build_leaf_entry(path.clone(), *mode, &stored).await?;
                     leaves.insert(path.clone(), leaf);
                 }
@@ -610,6 +741,7 @@ struct StoredBlob {
 struct ImportedCommit {
     id: ChangesetId,
     leaves: BTreeMap<CanonicalPath, LeafEntry>,
+    skipped_submodules: HashSet<CanonicalPath>,
     snapshot: MerkleTreeSnapshot,
 }
 
@@ -689,6 +821,7 @@ enum BlobSource {
 enum ParsedFileOp {
     DeleteAll,
     Delete(CanonicalPath),
+    SkipSubmodule(CanonicalPath),
     Copy {
         src: CanonicalPath,
         dst: CanonicalPath,
@@ -704,53 +837,69 @@ enum ParsedFileOp {
     },
 }
 
-struct FastExportCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
+struct FastExportStreamReader<R> {
+    reader: R,
     line: usize,
+    lookahead: VecDeque<Vec<u8>>,
 }
 
-impl<'a> FastExportCursor<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+impl<R: AsyncBufRead + Unpin> FastExportStreamReader<R> {
+    const fn new(reader: R) -> Self {
         Self {
-            data,
-            pos: 0,
+            reader,
             line: 0,
+            lookahead: VecDeque::new(),
         }
-    }
-
-    const fn is_eof(&self) -> bool {
-        self.pos >= self.data.len()
     }
 
     const fn line(&self) -> usize {
         if self.line == 0 { 1 } else { self.line }
     }
 
-    fn peek_byte(&self) -> Option<u8> {
-        self.data.get(self.pos).copied()
-    }
-
-    fn skip_blank_lines(&mut self) {
-        while self.data.get(self.pos) == Some(&b'\n') {
-            self.pos += 1;
-            self.line += 1;
+    async fn ensure_lookahead(&mut self, index: usize) -> Result<bool> {
+        while self.lookahead.len() <= index {
+            let mut buf = Vec::new();
+            let bytes_read = self.reader.read_until(b'\n', &mut buf).await?;
+            if bytes_read == 0 {
+                return Ok(false);
+            }
+            self.lookahead.push_back(buf);
         }
+        Ok(true)
     }
 
-    fn consume_optional_lf(&mut self) {
-        if self.data.get(self.pos) == Some(&b'\n') {
-            self.pos += 1;
-            self.line += 1;
-        }
-    }
-
-    fn peek_line(&self) -> Result<Option<&'a str>> {
-        if self.pos >= self.data.len() {
+    async fn peek_byte(&mut self) -> Result<Option<u8>> {
+        if !self.ensure_lookahead(0).await? {
             return Ok(None);
         }
-        let end = find_line_end(self.data, self.pos);
-        let slice = &self.data[self.pos..end];
+        Ok(self
+            .lookahead
+            .front()
+            .and_then(|line| line.first().copied()))
+    }
+
+    async fn consume_optional_lf(&mut self) -> Result<()> {
+        if self.peek_byte().await? == Some(b'\n')
+            && let Some(front) = self.lookahead.front_mut()
+        {
+            if front.len() <= 1 {
+                self.lookahead.pop_front();
+            } else {
+                front.drain(..1);
+            }
+            self.line += 1;
+        }
+        Ok(())
+    }
+
+    async fn peek_line(&mut self) -> Result<Option<&str>> {
+        if !self.ensure_lookahead(0).await? {
+            return Ok(None);
+        }
+        let Some(raw) = self.lookahead.front() else {
+            return Ok(None);
+        };
+        let slice = raw.strip_suffix(b"\n").unwrap_or(raw);
         let text = std::str::from_utf8(slice).map_err(|err| GitBridgeError::FastExportParse {
             line: self.line + 1,
             reason: format!("invalid UTF-8 line in fast-export stream: {err}"),
@@ -758,79 +907,98 @@ impl<'a> FastExportCursor<'a> {
         Ok(Some(text))
     }
 
-    fn next_line_after_lf_is_commit_subcommand(&self) -> bool {
-        let Some(&b'\n') = self.data.get(self.pos) else {
-            return false;
-        };
-        let next_pos = self.pos + 1;
-        if next_pos >= self.data.len() {
-            return false;
+    async fn next_line_after_lf_is_commit_subcommand(&mut self) -> Result<bool> {
+        if self.peek_byte().await? != Some(b'\n') {
+            return Ok(false);
         }
-        let end = find_line_end(self.data, next_pos);
-        std::str::from_utf8(&self.data[next_pos..end]).is_ok_and(is_commit_subcommand)
+        let next_slice = if self.lookahead.front().is_some_and(|line| line.len() > 1) {
+            let line = &self.lookahead[0][1..];
+            line.strip_suffix(b"\n").unwrap_or(line)
+        } else {
+            if !self.ensure_lookahead(1).await? {
+                return Ok(false);
+            }
+            let line = &self.lookahead[1];
+            line.strip_suffix(b"\n").unwrap_or(line)
+        };
+        Ok(std::str::from_utf8(next_slice).is_ok_and(is_commit_subcommand))
     }
 
-    fn read_line(&mut self) -> Result<Option<&'a str>> {
-        if self.pos >= self.data.len() {
+    async fn read_line(&mut self) -> Result<Option<String>> {
+        if !self.ensure_lookahead(0).await? {
             return Ok(None);
         }
-        let start = self.pos;
-        let end = find_line_end(self.data, start);
-        self.line += 1;
-        self.pos = if self.data.get(end) == Some(&b'\n') {
-            end + 1
-        } else {
-            end
+        let Some(mut raw) = self.lookahead.pop_front() else {
+            return Ok(None);
         };
-        let text = std::str::from_utf8(&self.data[start..end]).map_err(|err| {
-            GitBridgeError::FastExportParse {
-                line: self.line,
-                reason: format!("invalid UTF-8 line in fast-export stream: {err}"),
-            }
+        self.line += 1;
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+        }
+        let text = String::from_utf8(raw).map_err(|err| GitBridgeError::FastExportParse {
+            line: self.line,
+            reason: format!("invalid UTF-8 line in fast-export stream: {err}"),
         })?;
         Ok(Some(text))
     }
 
-    fn read_required_line(&mut self, context: &str) -> Result<&'a str> {
-        self.read_line()?
+    async fn read_required_line(&mut self, context: &str) -> Result<String> {
+        self.read_line()
+            .await?
             .ok_or_else(|| GitBridgeError::FastExportParse {
                 line: self.line(),
                 reason: format!("unexpected EOF: {context}"),
             })
     }
 
-    fn read_exact_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| GitBridgeError::FastExportParse {
-                line: self.line(),
-                reason: "data payload length overflow".to_owned(),
-            })?;
-        let slice =
-            self.data
-                .get(self.pos..end)
-                .ok_or_else(|| GitBridgeError::FastExportParse {
+    async fn read_exact_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(len.min(STREAM_BUF_CAPACITY));
+        let mut remaining = len;
+
+        while remaining > 0 {
+            let Some(front) = self.lookahead.front_mut() else {
+                break;
+            };
+            let take = remaining.min(front.len());
+            let chunk = &front[..take];
+            self.line += chunk
+                .iter()
+                .fold(0usize, |acc, &b| acc + usize::from(b == b'\n'));
+            out.extend_from_slice(chunk);
+            remaining -= take;
+            if take == front.len() {
+                self.lookahead.pop_front();
+            } else {
+                front.drain(..take);
+            }
+        }
+
+        while remaining > 0 {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                return Err(GitBridgeError::FastExportParse {
                     line: self.line(),
                     reason: format!(
-                        "truncated data payload: expected {len} bytes, {} remaining",
-                        self.data.len().saturating_sub(self.pos)
+                        "truncated data payload: expected {len} bytes, {} received",
+                        out.len()
                     ),
-                })?;
-        self.line += slice
-            .iter()
-            .fold(0usize, |acc, &b| acc + usize::from(b == b'\n'));
-        self.pos = end;
-        Ok(slice)
-    }
-}
+                });
+            }
+            let take = remaining.min(available.len());
+            let chunk = &available[..take];
+            self.line += chunk
+                .iter()
+                .fold(0usize, |acc, &b| acc + usize::from(b == b'\n'));
+            out.extend_from_slice(chunk);
+            self.reader.consume(take);
+            remaining -= take;
+        }
 
-fn find_line_end(data: &[u8], start: usize) -> usize {
-    let mut idx = start;
-    while idx < data.len() && data[idx] != b'\n' {
-        idx += 1;
+        Ok(out)
     }
-    idx
 }
 
 fn is_commit_subcommand(line: &str) -> bool {
@@ -867,7 +1035,7 @@ fn validate_import_config(config: &GitImportConfig) -> Result<()> {
     Ok(())
 }
 
-async fn run_git_fast_export(config: &GitImportConfig) -> Result<Vec<u8>> {
+fn spawn_git_fast_export(config: &GitImportConfig) -> Result<Child> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(&config.source_repo);
     cmd.args([
@@ -894,16 +1062,91 @@ async fn run_git_fast_export(config: &GitImportConfig) -> Result<Vec<u8>> {
             cmd.arg(r);
         }
     }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = cmd.output().await?;
-    if !output.status.success() {
-        return Err(GitBridgeError::GitCommand {
-            command: "git fast-export".to_owned(),
-            status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
+    cmd.spawn().map_err(GitBridgeError::from)
+}
+
+async fn finish_fast_export_child<'a>(
+    stream_res: Result<ImportState<'a>>,
+    child: &mut Child,
+    stderr_task: tokio::task::JoinHandle<std::io::Result<String>>,
+) -> Result<ImportState<'a>> {
+    match stream_res {
+        Ok(state) => {
+            let status = child.wait().await?;
+            let stderr_text = join_stderr_task(stderr_task).await;
+            if !status.success() {
+                return Err(GitBridgeError::GitCommand {
+                    command: "git fast-export".to_owned(),
+                    status: status.code(),
+                    stderr: stderr_text,
+                });
+            }
+            Ok(state)
+        }
+        Err(err) => {
+            let is_parse_err = matches!(err, GitBridgeError::FastExportParse { .. });
+            if !is_parse_err {
+                let _ = child.start_kill();
+            }
+            let status = child.wait().await?;
+            let stderr_text = join_stderr_task(stderr_task).await;
+            if is_parse_err && status.code().is_some_and(|code| code != 0) {
+                return Err(GitBridgeError::GitCommand {
+                    command: "git fast-export".to_owned(),
+                    status: status.code(),
+                    stderr: stderr_text,
+                });
+            }
+            Err(err)
+        }
     }
-    Ok(output.stdout)
+}
+
+async fn drain_bounded_stderr(
+    mut stderr: ChildStderr,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let n = stderr.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if captured.len() < max_bytes {
+            let take = n.min(max_bytes - captured.len());
+            captured.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+
+    let mut text = String::from_utf8_lossy(&captured).trim().to_owned();
+    if truncated {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str("[stderr truncated]");
+    }
+    Ok(text)
+}
+
+async fn join_stderr_task(handle: tokio::task::JoinHandle<std::io::Result<String>>) -> String {
+    match handle.await {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => format!("failed to read git stderr: {err}"),
+        Err(err) => format!("stderr reader task failed: {err}"),
+    }
 }
 
 async fn resolve_git_head_info(source_repo: &Path) -> GitHeadInfo {
@@ -954,39 +1197,45 @@ async fn read_git_blob_fallback(source_repo: &Path, oid: &str) -> Result<Vec<u8>
     Ok(output.stdout)
 }
 
-fn parse_commit_header(cursor: &mut FastExportCursor<'_>) -> Result<CommitHeader> {
+async fn parse_commit_header<R: AsyncBufRead + Unpin>(
+    reader: &mut FastExportStreamReader<R>,
+) -> Result<CommitHeader> {
     let mut mark: Option<u64> = None;
     let mut original_oid: Option<String> = None;
     let mut author: Option<ParsedIdentity> = None;
     let mut committer: Option<ParsedIdentity> = None;
 
     loop {
-        let line = cursor.read_required_line("expected commit header or data")?;
+        let line = reader
+            .read_required_line("expected commit header or data")
+            .await?;
         if let Some(mark_raw) = line.strip_prefix("mark :") {
-            mark = Some(parse_mark_number(mark_raw, cursor.line())?);
+            mark = Some(parse_mark_number(mark_raw, reader.line())?);
         } else if let Some(oid_raw) = line.strip_prefix("original-oid ") {
             original_oid = Some(oid_raw.trim().to_owned());
         } else if let Some(author_raw) = line.strip_prefix("author ") {
-            author = Some(parse_git_identity(author_raw, cursor.line())?);
+            author = Some(parse_git_identity(author_raw, reader.line())?);
         } else if let Some(committer_raw) = line.strip_prefix("committer ") {
-            committer = Some(parse_git_identity(committer_raw, cursor.line())?);
+            committer = Some(parse_git_identity(committer_raw, reader.line())?);
         } else if line.starts_with("encoding ") {
         } else if line.starts_with("gpgsig ") {
-            let sig_data = cursor.read_required_line("expected `data <N>` after gpgsig")?;
+            let sig_data = reader
+                .read_required_line("expected `data <N>` after gpgsig")
+                .await?;
             let len_raw =
                 sig_data
                     .strip_prefix("data ")
                     .ok_or_else(|| GitBridgeError::FastExportParse {
-                        line: cursor.line(),
+                        line: reader.line(),
                         reason: format!("expected `data <N>` after gpgsig, got `{sig_data}`"),
                     })?;
-            let byte_len = parse_data_len(len_raw, cursor.line())?;
-            let _ = cursor.read_exact_bytes(byte_len)?;
-            cursor.consume_optional_lf();
+            let byte_len = parse_data_len(len_raw, reader.line())?;
+            let _ = reader.read_exact_bytes(byte_len).await?;
+            reader.consume_optional_lf().await?;
         } else if let Some(len_raw) = line.strip_prefix("data ") {
-            let byte_len = parse_data_len(len_raw, cursor.line())?;
-            let raw_msg = cursor.read_exact_bytes(byte_len)?;
-            let message = String::from_utf8_lossy(raw_msg).into_owned();
+            let byte_len = parse_data_len(len_raw, reader.line())?;
+            let raw_msg = reader.read_exact_bytes(byte_len).await?;
+            let message = String::from_utf8_lossy(&raw_msg).into_owned();
             return Ok(CommitHeader {
                 mark,
                 original_oid,
@@ -996,30 +1245,30 @@ fn parse_commit_header(cursor: &mut FastExportCursor<'_>) -> Result<CommitHeader
             });
         } else {
             return Err(GitBridgeError::FastExportParse {
-                line: cursor.line(),
+                line: reader.line(),
                 reason: format!("unexpected directive inside commit header: `{line}`"),
             });
         }
     }
 }
 
-fn parse_reset(
-    cursor: &mut FastExportCursor<'_>,
+async fn parse_reset<R: AsyncBufRead + Unpin>(
+    reader: &mut FastExportStreamReader<R>,
     ref_raw: &str,
     state: &mut ImportState<'_>,
 ) -> Result<()> {
     let ref_name = RefName::parse(ref_raw.trim())?;
     let mut from_refish: Option<String> = None;
 
-    if let Some(peek) = cursor.peek_line()?
+    if let Some(peek) = reader.peek_line().await?
         && let Some(refish) = peek.strip_prefix("from ")
     {
-        let _ = cursor.read_line()?;
         from_refish = Some(refish.trim().to_owned());
+        let _ = reader.read_line().await?;
     }
 
     if let Some(refish) = from_refish {
-        let target = lookup_commit(&refish, state, cursor.line())?.clone();
+        let target = lookup_commit(&refish, state, reader.line())?.clone();
         state.ref_targets.insert(ref_name.clone(), target.id);
         state.commits_by_ref.insert(ref_name.clone(), target);
         state.reset_refs.remove(&ref_name);
@@ -1031,8 +1280,8 @@ fn parse_reset(
     Ok(())
 }
 
-fn parse_tag(
-    cursor: &mut FastExportCursor<'_>,
+async fn parse_tag<R: AsyncBufRead + Unpin>(
+    reader: &mut FastExportStreamReader<R>,
     tag_raw: &str,
     state: &mut ImportState<'_>,
 ) -> Result<()> {
@@ -1045,27 +1294,29 @@ fn parse_tag(
     let mut from_refish: Option<String> = None;
 
     loop {
-        let line = cursor.read_required_line("expected tag header or data")?;
+        let line = reader
+            .read_required_line("expected tag header or data")
+            .await?;
         if let Some(refish) = line.strip_prefix("from ") {
             from_refish = Some(refish.trim().to_owned());
         } else if let Some(len_raw) = line.strip_prefix("data ") {
-            let byte_len = parse_data_len(len_raw, cursor.line())?;
-            let _ = cursor.read_exact_bytes(byte_len)?;
-            cursor.consume_optional_lf();
+            let byte_len = parse_data_len(len_raw, reader.line())?;
+            let _ = reader.read_exact_bytes(byte_len).await?;
+            reader.consume_optional_lf().await?;
             break;
         } else if !(line.starts_with("mark :")
             || line.starts_with("original-oid ")
             || line.starts_with("tagger "))
         {
             return Err(GitBridgeError::FastExportParse {
-                line: cursor.line(),
+                line: reader.line(),
                 reason: format!("unexpected directive inside tag: `{line}`"),
             });
         }
     }
 
     if let Some(refish) = from_refish
-        && let Ok(target) = lookup_commit(&refish, state, cursor.line())
+        && let Ok(target) = lookup_commit(&refish, state, reader.line())
         && let Ok(tag_ref) = RefName::parse(&tag_ref_str)
     {
         state.ref_targets.insert(tag_ref, target.id);
@@ -1174,6 +1425,7 @@ fn build_imported_changeset(
     .map_err(GitBridgeError::from)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_imported_commit(
     state: &mut ImportState<'_>,
     ref_name: RefName,
@@ -1181,11 +1433,13 @@ fn record_imported_commit(
     original_oid: Option<String>,
     changeset_id: ChangesetId,
     leaves: BTreeMap<CanonicalPath, LeafEntry>,
+    skipped_submodules: HashSet<CanonicalPath>,
     snapshot: MerkleTreeSnapshot,
 ) {
     let imported = Arc::new(ImportedCommit {
         id: changeset_id,
         leaves,
+        skipped_submodules,
         snapshot,
     });
 
@@ -1228,6 +1482,7 @@ fn resolve_report_head(state: &ImportState<'_>, git_head: &GitHeadInfo) -> Optio
 
 fn apply_copy_or_rename(
     leaves: &mut BTreeMap<CanonicalPath, LeafEntry>,
+    skipped_submodules: &mut HashSet<CanonicalPath>,
     src: &CanonicalPath,
     dst: &CanonicalPath,
     remove_src: bool,
@@ -1237,6 +1492,8 @@ fn apply_copy_or_rename(
             leaves.remove(src);
         }
         clear_conflicting_paths(leaves, dst);
+        remove_skipped_submodules_conflicting(skipped_submodules, dst);
+        skipped_submodules.remove(dst);
         let moved = LeafEntry::new(dst.clone(), entry.mode, entry.kind)?;
         leaves.insert(dst.clone(), moved);
         return Ok(());
@@ -1249,6 +1506,15 @@ fn apply_copy_or_rename(
         .collect();
 
     if matching.is_empty() {
+        if skipped_submodules.contains(src) {
+            if remove_src {
+                skipped_submodules.remove(src);
+            }
+            remove_path_or_conflicting(leaves, dst);
+            remove_skipped_submodules_conflicting(skipped_submodules, dst);
+            skipped_submodules.insert(dst.clone());
+            return Ok(());
+        }
         return Err(GitBridgeError::Translation(format!(
             "missing source path `{src}` for copy/rename to `{dst}`"
         )));
@@ -1264,6 +1530,8 @@ fn apply_copy_or_rename(
         }
         let new_path = CanonicalPath::parse(&format!("{dst}/{rel}"))?;
         clear_conflicting_paths(leaves, &new_path);
+        remove_skipped_submodules_conflicting(skipped_submodules, &new_path);
+        skipped_submodules.remove(&new_path);
         let moved = LeafEntry::new(new_path.clone(), entry.mode, entry.kind)?;
         leaves.insert(new_path, moved);
     }
@@ -1276,6 +1544,31 @@ fn clear_conflicting_paths(leaves: &mut BTreeMap<CanonicalPath, LeafEntry>, path
             return true;
         }
         !existing.starts_with_prefix(path) && !path.starts_with_prefix(existing)
+    });
+}
+
+fn remove_path_or_conflicting(
+    leaves: &mut BTreeMap<CanonicalPath, LeafEntry>,
+    path: &CanonicalPath,
+) {
+    leaves.retain(|existing, _| {
+        existing != path && !existing.starts_with_prefix(path) && !path.starts_with_prefix(existing)
+    });
+}
+
+fn remove_skipped_submodules_at_or_under(
+    skipped: &mut HashSet<CanonicalPath>,
+    path: &CanonicalPath,
+) {
+    skipped.retain(|existing| existing != path && !existing.starts_with_prefix(path));
+}
+
+fn remove_skipped_submodules_conflicting(
+    skipped: &mut HashSet<CanonicalPath>,
+    path: &CanonicalPath,
+) {
+    skipped.retain(|existing| {
+        existing != path && !existing.starts_with_prefix(path) && !path.starts_with_prefix(existing)
     });
 }
 
@@ -1297,11 +1590,17 @@ fn parse_data_len(raw: &str, line: usize) -> Result<usize> {
         })
 }
 
-fn parse_git_file_mode(mode_raw: &str, path: &CanonicalPath) -> Result<FileMode> {
+enum ParsedGitMode {
+    File(FileMode),
+    Submodule,
+}
+
+fn parse_git_file_mode(mode_raw: &str, path: &CanonicalPath) -> Result<ParsedGitMode> {
     match mode_raw.trim() {
-        "100644" | "644" => Ok(FileMode::Regular),
-        "100755" | "755" => Ok(FileMode::Executable),
-        "120000" => Ok(FileMode::Symlink),
+        "100644" | "644" => Ok(ParsedGitMode::File(FileMode::Regular)),
+        "100755" | "755" => Ok(ParsedGitMode::File(FileMode::Executable)),
+        "120000" => Ok(ParsedGitMode::File(FileMode::Symlink)),
+        "160000" => Ok(ParsedGitMode::Submodule),
         other => Err(GitBridgeError::UnsupportedFileMode {
             mode: other.to_owned(),
             path: path.to_string(),

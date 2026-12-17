@@ -16,7 +16,7 @@ use dvalin_core::{
 };
 use dvalin_git_bridge::{
     GitBridgeError, GitImportConfig, GitImporter, GitMirrorConfig, GitMirrorExporter,
-    MirrorWatermark, MirrorWorker, MirrorWorkerConfig, MirroredRef,
+    MirrorWatermark, MirrorWorker, MirrorWorkerConfig, MirroredRef, SubmodulePolicy,
 };
 use dvalin_store::{SqliteMetadataStore, SqliteStoreConfig};
 use tempfile::TempDir;
@@ -747,5 +747,255 @@ fn mirror_watermark_atomic_json_roundtrip_and_rejects_corrupt_json() -> Result<(
         .err()
         .ok_or("expected corrupt JSON error")?;
     assert!(matches!(err, GitBridgeError::Watermark { .. }));
+    Ok(())
+}
+
+fn deterministic_payload(seed: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = u32::from(seed).wrapping_add(1);
+    for idx in 0..len {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let hi = u8::try_from((state >> 16) & 0xff).unwrap_or(0);
+        let lo = u8::try_from(idx & 0xff).unwrap_or(0);
+        out.push(hi ^ lo);
+    }
+    out
+}
+
+fn build_submodule_test_repo(root: &Path) -> Result<(std::path::PathBuf, String), BoxError> {
+    let sub_repo = root.join("sub_repo");
+    init_git_repo_with_identity(&sub_repo)?;
+    fs::write(sub_repo.join("sub.txt"), b"inside submodule\n")?;
+    run_git(&sub_repo, &["add", "sub.txt"])?;
+    run_git(&sub_repo, &["commit", "-m", "initial submodule commit"])?;
+    let sub_oid = run_git(&sub_repo, &["rev-parse", "HEAD"])?;
+
+    let parent_repo = root.join("parent_repo");
+    init_git_repo_with_identity(&parent_repo)?;
+    fs::write(parent_repo.join("README.md"), b"parent v1\n")?;
+    fs::create_dir_all(parent_repo.join("vendor"))?;
+    fs::write(
+        parent_repo.join("vendor/mod_a"),
+        b"regular file before submodule\n",
+    )?;
+    run_git(&parent_repo, &["add", "-A"])?;
+    run_git(
+        &parent_repo,
+        &["commit", "-m", "commit 1: regular file at vendor/mod_a"],
+    )?;
+
+    fs::write(parent_repo.join("README.md"), b"parent v2\n")?;
+    run_git(&parent_repo, &["rm", "-f", "vendor/mod_a"])?;
+    let cacheinfo = format!("160000,{sub_oid},vendor/mod_a");
+    run_git(
+        &parent_repo,
+        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+    )?;
+    let sub_url = sub_repo.to_str().ok_or("non-UTF-8 sub_repo path")?;
+    run_git(
+        &parent_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_url,
+            "deps/sub_b",
+        ],
+    )?;
+    run_git(
+        &parent_repo,
+        &[
+            "commit",
+            "-m",
+            "commit 2: replace file with gitlink and add submodule",
+        ],
+    )?;
+
+    Ok((parent_repo, sub_oid))
+}
+
+#[tokio::test]
+async fn streamed_multi_commit_import_exceeding_one_mib() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let src_git = tmp.path().join("src_large_stream");
+    init_git_repo_with_identity(&src_git)?;
+
+    let chunk_size = 460 * 1024;
+    let p1_v1 = deterministic_payload(1, chunk_size);
+    let p2 = deterministic_payload(2, chunk_size);
+    let p3 = deterministic_payload(3, chunk_size);
+    let p1_v2 = deterministic_payload(4, chunk_size);
+    let p4 = deterministic_payload(5, chunk_size);
+
+    fs::create_dir_all(src_git.join("assets"))?;
+    fs::write(src_git.join("assets/part1.bin"), &p1_v1)?;
+    run_git(&src_git, &["add", "-A"])?;
+    run_git(&src_git, &["commit", "-m", "large commit 1"])?;
+
+    fs::write(src_git.join("assets/part2.bin"), &p2)?;
+    run_git(&src_git, &["add", "-A"])?;
+    run_git(&src_git, &["commit", "-m", "large commit 2"])?;
+
+    fs::write(src_git.join("assets/part3.bin"), &p3)?;
+    fs::write(src_git.join("assets/part1.bin"), &p1_v2)?;
+    run_git(&src_git, &["add", "-A"])?;
+    run_git(&src_git, &["commit", "-m", "large commit 3"])?;
+
+    fs::write(src_git.join("assets/part4.bin"), &p4)?;
+    fs::write(src_git.join("README.md"), b"streamed > 1 MiB repo\n")?;
+    run_git(&src_git, &["add", "-A"])?;
+    run_git(&src_git, &["commit", "-m", "large commit 4"])?;
+
+    let (cas, store) = open_test_stores(tmp.path()).await?;
+    let repo = RepoId::parse("large-stream-repo")?;
+    let importer = GitImporter::new(cas.clone(), store.clone());
+    let report = importer
+        .import(&GitImportConfig::new(repo.clone(), &src_git))
+        .await?;
+
+    assert_eq!(report.commits_imported, 4);
+    assert!(report.blobs_stored >= 6);
+
+    let head = report.head_changeset.ok_or("missing streamed head")?;
+    let history = store.log_history(&repo, &head, 10).await?;
+    assert_eq!(history.len(), 4);
+
+    let head_leaves = load_leaves_from_cas(cas.as_ref(), history[0].changeset.tree).await?;
+    let expected_files = [
+        ("assets/part1.bin", p1_v2.as_slice()),
+        ("assets/part2.bin", p2.as_slice()),
+        ("assets/part3.bin", p3.as_slice()),
+        ("assets/part4.bin", p4.as_slice()),
+        ("README.md", b"streamed > 1 MiB repo\n".as_slice()),
+    ];
+    for (raw_path, expected_bytes) in expected_files {
+        let path = CanonicalPath::parse(raw_path)?;
+        let leaf = head_leaves.get(&path).ok_or("missing streamed leaf")?;
+        let LeafKind::Blob { id, size } = leaf.kind else {
+            return Err("expected blob leaf".into());
+        };
+        assert_eq!(size, u64::try_from(expected_bytes.len())?);
+        assert_eq!(cas.get_blob(&id).await?, expected_bytes);
+    }
+
+    let c1_leaves = load_leaves_from_cas(cas.as_ref(), history[3].changeset.tree).await?;
+    let c1_part1 = c1_leaves
+        .get(&CanonicalPath::parse("assets/part1.bin")?)
+        .ok_or("missing commit 1 part1.bin")?;
+    let LeafKind::Blob { id: c1_id, .. } = c1_part1.kind else {
+        return Err("expected blob in commit 1".into());
+    };
+    assert_eq!(cas.get_blob(&c1_id).await?, p1_v1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn submodule_gitlink_policy_reject_skip_and_record_marker() -> Result<(), BoxError> {
+    let tmp = TempDir::new()?;
+    let (parent_repo, sub_oid) = build_submodule_test_repo(tmp.path())?;
+
+    // 1. Default Reject policy fails cleanly with UnsupportedFileMode("160000")
+    let (cas_rej, store_rej) = open_test_stores(&tmp.path().join("rej")).await?;
+    let repo_rej = RepoId::parse("submodule-reject")?;
+    let cfg_rej = GitImportConfig::new(repo_rej.clone(), &parent_repo);
+    assert_eq!(cfg_rej.submodule_policy, SubmodulePolicy::Reject);
+    let err = GitImporter::new(cas_rej, store_rej)
+        .import(&cfg_rej)
+        .await
+        .err()
+        .ok_or("expected Reject policy to fail on 160000 gitlink")?;
+    assert!(
+        matches!(err, GitBridgeError::UnsupportedFileMode { ref mode, .. } if mode == "160000"),
+        "unexpected error for Reject policy: {err:?}"
+    );
+
+    // 2. Skip policy drops prior regular file replaced by submodule and skips gitlinks
+    let (cas_skip, store_skip) = open_test_stores(&tmp.path().join("skip")).await?;
+    let repo_skip = RepoId::parse("submodule-skip")?;
+    let cfg_skip = GitImportConfig::new(repo_skip.clone(), &parent_repo)
+        .with_submodule_policy(SubmodulePolicy::Skip);
+    let skip_report = GitImporter::new(cas_skip.clone(), store_skip.clone())
+        .import(&cfg_skip)
+        .await?;
+    assert_eq!(skip_report.commits_imported, 2);
+    let skip_head = skip_report.head_changeset.ok_or("missing skip head")?;
+    let skip_hist = store_skip.log_history(&repo_skip, &skip_head, 5).await?;
+    assert_eq!(skip_hist.len(), 2);
+
+    let c1_leaves = load_leaves_from_cas(cas_skip.as_ref(), skip_hist[1].changeset.tree).await?;
+    assert!(c1_leaves.contains_key(&CanonicalPath::parse("vendor/mod_a")?));
+
+    let c2_leaves = load_leaves_from_cas(cas_skip.as_ref(), skip_hist[0].changeset.tree).await?;
+    assert!(c2_leaves.contains_key(&CanonicalPath::parse("README.md")?));
+    assert!(c2_leaves.contains_key(&CanonicalPath::parse(".gitmodules")?));
+    assert!(
+        !c2_leaves.contains_key(&CanonicalPath::parse("vendor/mod_a")?),
+        "prior file replaced by skipped submodule must be removed"
+    );
+    assert!(!c2_leaves.contains_key(&CanonicalPath::parse("deps/sub_b")?));
+
+    // 3. RecordMarker policy stores canonical regular-file submodule-commit markers
+    let (cas_mark, store_mark) = open_test_stores(&tmp.path().join("mark")).await?;
+    let repo_mark = RepoId::parse("submodule-marker")?;
+    let cfg_mark = GitImportConfig::new(repo_mark.clone(), &parent_repo)
+        .with_submodule_policy(SubmodulePolicy::RecordMarker);
+    let mark_report = GitImporter::new(cas_mark.clone(), store_mark.clone())
+        .import(&cfg_mark)
+        .await?;
+    assert_eq!(mark_report.commits_imported, 2);
+    let mark_head = mark_report.head_changeset.ok_or("missing marker head")?;
+    let mark_cs = store_mark
+        .get_changeset(&repo_mark, &mark_head)
+        .await?
+        .ok_or("missing marker changeset")?;
+    let mark_leaves = load_leaves_from_cas(cas_mark.as_ref(), mark_cs.changeset.tree).await?;
+    let expected_marker = format!("submodule-commit:{sub_oid}\n").into_bytes();
+
+    for sub_path in ["vendor/mod_a", "deps/sub_b"] {
+        let leaf = mark_leaves
+            .get(&CanonicalPath::parse(sub_path)?)
+            .ok_or("missing submodule marker leaf")?;
+        assert_eq!(leaf.mode, FileMode::Regular);
+        let LeafKind::Blob { id, size } = leaf.kind else {
+            return Err("expected regular marker blob".into());
+        };
+        assert_eq!(size, u64::try_from(expected_marker.len())?);
+        assert_eq!(cas_mark.get_blob(&id).await?, expected_marker);
+    }
+
+    // 4. Streamed rename/delete of a skipped submodule works cleanly under Skip policy
+    let (cas_stream, store_stream) = open_test_stores(&tmp.path().join("stream_skip")).await?;
+    let repo_stream = RepoId::parse("submodule-stream-skip")?;
+    let stream_cfg =
+        GitImportConfig::new(repo_stream, tmp.path()).with_submodule_policy(SubmodulePolicy::Skip);
+    let stream_payload = format!(
+        "commit refs/heads/main\n\
+         mark :1\n\
+         author Alice <alice@example.org> 1700000000 +0000\n\
+         committer Alice <alice@example.org> 1700000000 +0000\n\
+         data 13\n\
+         add submodule\n\
+         M 160000 {sub_oid} deps/sub_old\n\
+         M 100644 inline keep.txt\n\
+         data 5\n\
+         keep\n\
+         \n\
+         commit refs/heads/main\n\
+         mark :2\n\
+         author Alice <alice@example.org> 1700000010 +0000\n\
+         committer Alice <alice@example.org> 1700000010 +0000\n\
+         data 16\n\
+         rename submodule\n\
+         from :1\n\
+         R deps/sub_old deps/sub_new\n"
+    );
+    let stream_report = GitImporter::new(cas_stream.clone(), store_stream)
+        .import_stream(&stream_cfg, stream_payload.as_bytes())
+        .await?;
+    assert_eq!(stream_report.commits_imported, 2);
+    let _ = stream_report.head_changeset.ok_or("missing stream head")?;
+
     Ok(())
 }

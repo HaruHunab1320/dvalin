@@ -151,11 +151,7 @@ pub async fn run_simulation(cfg: SimConfig) -> Result<SimReport, SimError> {
     )
     .await?;
 
-    let server_stats = harness.server_cas.stats();
-    let client_stats = harness.client_cas.stats();
-    let cas_hits = server_stats.hits.saturating_add(client_stats.hits);
-    let cas_misses = server_stats.misses.saturating_add(client_stats.misses);
-    let cas_hit_rate = compute_hit_rate(cas_hits, cas_misses);
+    let cas_summary = aggregate_cas_stats(harness.server_cas.stats(), harness.client_cas.stats());
 
     let workspace_materializations = u64::try_from(aggregate.workspace_setup_ms.len()).unwrap_or(0);
     let workspace_setup_latency = LatencySummary::from_samples_ms(&aggregate.workspace_setup_ms);
@@ -180,9 +176,11 @@ pub async fn run_simulation(cfg: SimConfig) -> Result<SimReport, SimError> {
         total_operations,
         workspace_materializations,
         workspace_setup_latency,
-        cas_hits,
-        cas_misses,
-        cas_hit_rate,
+        cas_ram_hits: cas_summary.ram_hits,
+        cas_disk_hits: cas_summary.disk_hits,
+        cas_hits: cas_summary.total_hits,
+        cas_misses: cas_summary.misses,
+        cas_hit_rate: cas_summary.ram_hit_rate,
         checkout_free_queries: aggregate.checkout_free_queries,
         commits_attempted: aggregate.commits_attempted,
         lands_succeeded: aggregate.lands_succeeded,
@@ -1295,6 +1293,34 @@ async fn verify_merkle_tree_dag(
     Ok((true, leaves))
 }
 
+struct AggregatedCasStats {
+    ram_hits: u64,
+    disk_hits: u64,
+    total_hits: u64,
+    misses: u64,
+    ram_hit_rate: f64,
+}
+
+fn aggregate_cas_stats(
+    server_stats: dvalin_cas::CasCacheStats,
+    client_stats: dvalin_cas::CasCacheStats,
+) -> AggregatedCasStats {
+    let ram_hits = server_stats.hits.saturating_add(client_stats.hits);
+    let disk_hits = server_stats
+        .disk_hits
+        .saturating_add(client_stats.disk_hits);
+    let total_hits = ram_hits.saturating_add(disk_hits);
+    let misses = server_stats.misses.saturating_add(client_stats.misses);
+    let ram_hit_rate = compute_hit_rate(ram_hits, misses);
+    AggregatedCasStats {
+        ram_hits,
+        disk_hits,
+        total_hits,
+        misses,
+        ram_hit_rate,
+    }
+}
+
 fn compute_hit_rate(hits: u64, misses: u64) -> f64 {
     let total = hits.saturating_add(misses);
     if total == 0 {
@@ -1303,5 +1329,44 @@ fn compute_hit_rate(hits: u64, misses: u64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     {
         (hits as f64) / (total as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn aggregate_cas_stats_separates_ram_lru_and_nvme_disk_hits() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let server_cas = LocalNvmeCas::new(LocalCasConfig::new(dir.path().join("server-cas")))?;
+        let client_cas = LocalNvmeCas::new(LocalCasConfig::new(dir.path().join("client-cas")))?;
+
+        let s_blob = server_cas.put_blob(b"server payload").await?;
+        let c_blob = client_cas.put_blob(b"client payload").await?;
+
+        // Warm RAM-LRU hits
+        assert_eq!(server_cas.get_blob(&s_blob).await?, b"server payload");
+        assert_eq!(client_cas.get_blob(&c_blob).await?, b"client payload");
+
+        // Evict RAM cache on client_cas to force a RAM miss + NVMe disk hit
+        client_cas.clear_cache();
+        assert_eq!(client_cas.get_blob(&c_blob).await?, b"client payload");
+
+        // Compressed read on server_cas hits NVMe disk directly
+        let compressed = server_cas
+            .get_compressed_object(&ObjectId::Blob(s_blob))
+            .await?;
+        assert_ne!(compressed.len(), 0);
+
+        let summary = aggregate_cas_stats(server_cas.stats(), client_cas.stats());
+        assert_eq!(summary.ram_hits, 2);
+        assert_eq!(summary.disk_hits, 2);
+        assert_eq!(summary.total_hits, 4);
+        assert_eq!(summary.misses, 1);
+        assert!((summary.ram_hit_rate - (2.0 / 3.0)).abs() < 1e-12);
+        Ok(())
     }
 }

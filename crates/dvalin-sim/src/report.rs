@@ -71,11 +71,17 @@ pub struct SimReport {
     pub workspace_materializations: u64,
     /// Latency distribution for workspace materialization setup.
     pub workspace_setup_latency: LatencySummary,
-    /// Total hot-cache `CAS` read hits observed.
+    /// In-memory `LRU` hot-cache `CAS` read hits (`CasCacheStats::hits`).
+    #[serde(default)]
+    pub cas_ram_hits: u64,
+    /// `NVMe` disk `CAS` read hits (`CasCacheStats::disk_hits`).
+    #[serde(default)]
+    pub cas_disk_hits: u64,
+    /// Total `CAS` object read hits across RAM-LRU and `NVMe` disk (`cas_ram_hits + cas_disk_hits`).
     pub cas_hits: u64,
-    /// Total hot-cache `CAS` read misses observed.
+    /// Total in-memory `LRU` hot-cache `CAS` read misses (`CasCacheStats::misses`).
     pub cas_misses: u64,
-    /// Warm `CAS` hit ratio (`cas_hits / (cas_hits + cas_misses)`).
+    /// Warm in-memory `LRU` hot-cache hit ratio (`cas_ram_hits / (cas_ram_hits + cas_misses)`).
     pub cas_hit_rate: f64,
     /// Total checkout-free server API queries executed (`read`, `tree`, `diff`, `affected`).
     pub checkout_free_queries: u64,
@@ -125,8 +131,10 @@ impl SimReport {
         );
         let _ = writeln!(
             out,
-            "  cas_cache:              hits={} misses={} hit_rate={:.4}%",
+            "  cas_cache:              hits={} (ram_hits={} disk_hits={}) misses={} hit_rate={:.4}%",
             self.cas_hits,
+            self.cas_ram_hits,
+            self.cas_disk_hits,
             self.cas_misses,
             self.cas_hit_rate * 100.0
         );
@@ -193,9 +201,11 @@ mod tests {
             total_operations: 500,
             workspace_materializations: 150,
             workspace_setup_latency: LatencySummary::from_samples_ms(&[1.0, 2.0, 3.0]),
+            cas_ram_hits: 950,
+            cas_disk_hits: 45,
             cas_hits: 995,
-            cas_misses: 5,
-            cas_hit_rate: 0.995,
+            cas_misses: 50,
+            cas_hit_rate: 0.95,
             checkout_free_queries: 200,
             commits_attempted: 150,
             lands_succeeded: 130,
@@ -209,9 +219,46 @@ mod tests {
         let json = report.to_json_pretty()?;
         let decoded: SimReport = serde_json::from_str(&json)?;
         assert_eq!(decoded, report);
+        assert_eq!(
+            decoded.cas_ram_hits + decoded.cas_disk_hits,
+            decoded.cas_hits
+        );
         let human = report.format_human();
+        assert!(human.contains("ram_hits=950"));
+        assert!(human.contains("disk_hits=45"));
+        assert!(human.contains("hits=995 (ram_hits=950 disk_hits=45)"));
         assert!(human.contains("merkle_root_verified:   true"));
         assert!(human.contains("lost_commits:           0"));
+
+        let legacy_json = r#"{
+            "seed": 42,
+            "agent_count": 10,
+            "total_operations": 50,
+            "workspace_materializations": 10,
+            "workspace_setup_latency": {
+                "min_ms": 1.0,
+                "p50_ms": 1.0,
+                "p95_ms": 1.0,
+                "max_ms": 1.0,
+                "samples": 10
+            },
+            "cas_hits": 100,
+            "cas_misses": 0,
+            "cas_hit_rate": 1.0,
+            "checkout_free_queries": 10,
+            "commits_attempted": 10,
+            "lands_succeeded": 10,
+            "conflicts_expected_and_observed": 0,
+            "client_restarts": 0,
+            "lost_commits": 0,
+            "merkle_root_verified": true,
+            "elapsed_ms": 100.0,
+            "merges_per_sec": 100.0
+        }"#;
+        let legacy: SimReport = serde_json::from_str(legacy_json)?;
+        assert_eq!(legacy.cas_ram_hits, 0);
+        assert_eq!(legacy.cas_disk_hits, 0);
+        assert_eq!(legacy.cas_hits, 100);
         Ok(())
     }
 }

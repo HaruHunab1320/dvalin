@@ -10,4 +10,4 @@ pub use exporter::{
     ExportReport, GitMirrorConfig, GitMirrorExporter, MirrorWatermark, MirrorWorker,
     MirrorWorkerConfig, MirrorWorkerStatus, MirroredRef,
 };
-pub use importer::{GitImportConfig, GitImporter, ImportReport};
+pub use importer::{GitImportConfig, GitImporter, ImportReport, SubmodulePolicy};
