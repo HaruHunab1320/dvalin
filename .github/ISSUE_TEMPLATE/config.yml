@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/HaruHunab1320/dvalin/security/advisories/new
+    about: Privately report security issues per SECURITY.md
+  - name: Architecture & Quickstart Docs
+    url: https://github.com/HaruHunab1320/dvalin/blob/main/README.md
+    about: Check setup, benchmarks, and ADRs before filing an issue

@@ -1,6 +1,6 @@
 # Contributing to Dvalin
 
-Thank you for contributing to Dvalin! Please review `AGENTS.md` alongside this guide before opening a pull request or creating a changeset.
+Thank you for contributing to Dvalin! Please review [AGENTS.md](AGENTS.md), our [Code of Conduct](CODE_OF_CONDUCT.md), and our [Security Policy](SECURITY.md) before opening a pull request or creating a changeset.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ Thank you for contributing to Dvalin! Please review `AGENTS.md` alongside this g
 ## Local Setup
 
 ```sh
-git clone git@github.com:HaruHunab1320/dvalin.git
+git clone https://github.com/HaruHunab1320/dvalin.git
 cd dvalin
 just check
 ```
@@ -35,7 +35,7 @@ Everything builds and tests 100% locally with zero cloud accounts or external se
 
 ## Architectural Decision Records (ADRs)
 
-Changes affecting `dvalin-core` data models, trait interfaces, Merkle encodings, or `dvalin-proto` wire/CLI schemas require an accepted ADR in `docs/adr/` using `docs/adr/0000-template.md` before implementation begins.
+Changes affecting `dvalin-core` data models, trait interfaces, Merkle encodings, or `dvalin-proto` wire/CLI schemas require an accepted ADR in [docs/adr/](docs/adr/README.md) using [docs/adr/0000-template.md](docs/adr/0000-template.md) before implementation begins.
 
 ## Licensing
 

@@ -17,10 +17,10 @@ flowchart TD
     cas["dvalin-cas<br/>(NVMe Sharded BLAKE3+zstd CAS & ColdStore)"]
     store["dvalin-store<br/>(SQLite WAL MetadataStore & Audit Log)"]
     ws["dvalin-workspace<br/>(CoW Materializer & O(edited) Status)"]
-    server["dvalin-server / dvalind<br/>(HTTP/2 + rustls Daemon, RBAC, VCS Ops)"]
+    server["dvalin-server / dvalind<br/>(HTTP/2 + rustls Daemon, RBAC, VCS, Forge Queue)"]
     cli["dvalin-cli / dvalin<br/>(Human + --json / --ndjson Client)"]
-    forge["dvalin-forge / dvalin-worker<br/>(Target Graph, Action Cache, Bisect, Hooks)"]
-    git["dvalin-git-bridge<br/>(Bidirectional Git Import & Mirror)"]
+    forge["dvalin-forge / dvalin-worker<br/>(Target Graph, Lockfiles, EnvLayerCache, Action Cache, Bisect)"]
+    git["dvalin-git-bridge<br/>(Streaming Git Import & Mirror)"]
     sim["dvalin-sim<br/>(Chaos & Multi-Agent Load Simulator)"]
 
     proto --> core
@@ -32,6 +32,7 @@ flowchart TD
     server --> proto
     server --> cas
     server --> store
+    server --> git
 
     cli --> core
     cli --> proto
@@ -68,7 +69,7 @@ flowchart TD
 | `dvalin-cas` | lib | Sharded NVMe `BLAKE3` + `zstd` CAS, LRU hot cache, chunked streaming, `ColdStore` / `TieredCas` | `dvalin-core` |
 | `dvalin-store` | lib | Embedded `SQLite` WAL `MetadataStore`, changeset WAL, optimistic CAS refs, leases, audit log | `dvalin-core` |
 | `dvalin-workspace` | lib | Shared `ProjectionCache`, CoW checkouts (`clonefile` / `FICLONE` / `OverlayFS`), `O(edited)` status | `dvalin-core` |
-| `dvalin-server` | lib + `dvalind` bin | HTTP/2 + `rustls` daemon, Ed25519 RBAC, checkout-free queries, server-side commit/merge/rebase/land | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-store` |
+| `dvalin-server` | lib + `dvalind` bin | HTTP/2 + `rustls` daemon, PoP/mTLS RBAC, checkout-free queries, Forge coordinator, `import-git`/`mirror-git` | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-store`, `dvalin-git-bridge` |
 | `dvalin-cli` | lib + `dvalin` bin | Human CLI + deterministic `--json` / `--ndjson` client driving `dvalind` & `dvalin-workspace` | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-workspace` |
 | `dvalin-forge` | lib + `dvalin-worker` bin | `dvalin.toml` target graph, `AffectedPruner`, `ActionCache`, `WarmWorkerPool`, `OptimisticLandPipeline`, `BisectEngine`, `HookDispatcher` | `dvalin-core`, `dvalin-proto`, `dvalin-cas`, `dvalin-store`, `dvalin-workspace` |
 | `dvalin-git-bridge` | lib | Bidirectional Git object/ref importer and asynchronous mirror exporter | `dvalin-core`, `dvalin-cas`, `dvalin-store` |
@@ -114,7 +115,7 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 └── tmp/                                   # Staging dir for atomic NamedTempFile writes
 ```
 
-- **Compression & Durability:** Payloads are compressed with `zstd` (`DEFAULT_ZSTD_LEVEL = 3`), staged in `<cas_root>/tmp/`, flushed and `sync_all()`ed, and published atomically with `persist_noclobber()` (existing shards are verified against their expected digest on collision).
+- **Compression & Durability:** Payloads are compressed with `zstd` (`DEFAULT_ZSTD_LEVEL = 3`) with bounded streaming decompression (`max_decompressed_bytes`), staged in `<cas_root>/tmp/`, published atomically with `persist_noclobber()`, and shard parent directories are `fsync`ed (`touch_shard_mtime` updates accessed shards safely for GC grace windows). Batch ingestion (`put_blobs_batch` / `put_trees_batch`) uses Two-Phase APFS batch durability on macOS and `sync_data()` + deduplicated parent directory `fsync` on Linux ([ADR-0004](adr/0004-cas-batch-writes-and-lockfile-override-scoping.md)).
 - **Bounded LRU Hot Cache:** `LocalCasConfig` configures an in-memory `LruCache<ObjectId, Arc<Vec<u8>>>` bounded by total uncompressed bytes (`DEFAULT_MAX_CACHE_BYTES = 64 MiB`) and max single-entry size (`DEFAULT_MAX_CACHE_ENTRY_BYTES = 4 MiB`), tracking `CasCacheStats` (`hits`, `misses`, `entries`, `bytes_used`).
 - **Strict Read Verification:** `strict_read_verify = true` verifies the streaming `BLAKE3` digest whenever compressed objects are read from disk or streamed.
 - **Bounded-Memory Streaming (`dvalin-cas::stream`):** `negotiate_missing` batches `CasStore::has_many`; `StreamingBlobWriter` and `StreamingBlobReader` stream `64 KiB` (`DEFAULT_CHUNK_SIZE`) chunks (`Decompressed` or `RawCompressed`) with incremental hashing.
@@ -136,7 +137,7 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 - **Single Serialized Writer:** An `AsyncMutex<Connection>` serializes `IMMEDIATE` write transactions on Tokio's blocking thread pool, verifying `Changeset::verify_id()` before insertion.
 - **Concurrent Reader Pool:** A `Semaphore`-bounded pool (`DEFAULT_READER_POOL_SIZE = 8`) of `PRAGMA query_only = ON` connections serves history, blame, ref, lease, and audit queries concurrently without blocking on readers.
 
-### Schema (`v001_initial`)
+### Schema (`v001_initial` + `v002_pilot_hardening`)
 
 | Table | Purpose | Key Indexes / Guarantees |
 | --- | --- | --- |
@@ -144,8 +145,11 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 | `changeset_paths` | Normalized per-changeset path index populated atomically with each commit | `idx_changeset_paths_lookup(repo, path, seq DESC)` for fast `blame_path` |
 | `refs` | Mutable branch pointers (`target`, optimistic `version`, `updated_at_ms`) | Atomic `compare_and_swap_ref(repo, name, expected, new_target)` |
 | `workspaces` | Active `WorkspaceLease` metadata (`workspace_id`, `repo`, `owner`, `base_changeset`, `sparse_prefixes_json`) | `idx_workspaces_repo(repo, owner)` |
+| `repo_objects` | Per-repo CAS object ownership (`repo`, `object_kind`, `object_id`) enforcing tenant isolation | `PRIMARY KEY (repo, object_kind, object_id)` |
+| `revoked_tokens` | Persisted capability token revocations (`token_id`, `revoked_at_ms`, `expires_at_ms`) | `PRIMARY KEY (token_id)` checked during auth verification |
+| `forge_jobs` | Lease-backed CI coordinator job queue (`job_id`, `repo`, `status`, `worker_id`, `lease_expires_at_ms`, `spec_json`, `outcomes_json`) | Atomic lease claiming, heartbeat renewal, and completion persistence |
 | `audit_log` | Append-only security & VCS event journal (`seq`, `repo`, `actor`, `action`, `detail_json`) | `idx_audit_log_repo(repo, seq)` |
-| `schema_migrations` | Idempotent versioned schema migration ledger | `LATEST_SCHEMA_VERSION = 1` |
+| `schema_migrations` | Idempotent versioned schema migration ledger | `LATEST_SCHEMA_VERSION = 2` |
 
 ---
 
@@ -158,7 +162,7 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 └── <tree_id>/                  # Shared read-only projection (single-flight per TreeId)
     ├── ...materialized files...
     ├── .manifest.json          # ProjectionManifest (sorted paths, BlobIds, sizes, FileModes)
-    └── .baseline.idx           # Pre-captured BaselineIndex (DVWSIDX\t1\t<count>)
+    └── .baseline.idx           # Pre-captured BaselineIndex (DVWSIDX\t2\t<count>)
 
 <workspaces_root>/
 ├── .dvalin-state/
@@ -181,9 +185,9 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 
 `LocalWorkspaceProvider` avoids full-repo content hashing:
 
-- **`DirtyJournal`:** Optional thread-safe in-memory edit log (`journal_status`) recording explicit agent mutations in `O(1)` per edit (collapsing `Added` + `Deleted` into clean).
-- **`OverlayFS` Upperdir Scan (`scan_overlay_upperdir`):** Walks only `upperdir` in `O(edited)` time without touching `lowerdir`, interpreting `.wh.<name>`, `.wh..wh..opq`, and `(0, 0)` character-device whiteout nodes.
-- **Parallel Stat-Only Baseline Scan (`scan_dirty_entries`):** Walks directories across `std::thread::scope` workers comparing `fs::symlink_metadata` (`size`, `mtime_ns`, `is_symlink`) against the `.idx` baseline without reading untouched file contents. `diff_workspace()` reads and hashes **only** files flagged dirty.
+- **`DirtyJournal`:** Optional thread-safe in-memory edit log (`journal_status`) recording explicit agent mutations in `O(1)` per edit (falling back automatically to baseline scan if missing or restarted).
+- **`OverlayFS` Upperdir Scan (`scan_overlay_upperdir`):** Walks only `upperdir` in `O(edited)` time without touching `lowerdir`, interpreting `.wh.<name>`, `(0, 0)` char-device whiteouts, directory-replaced-by-file deletions, and `trusted.overlay.opaque` / `user.overlay.opaque` xattrs ([ADR-0005](adr/0005-linux-sandbox-overlayfs-and-cross-platform-cow.md)).
+- **Parallel Stat-Only Baseline Scan (`scan_dirty_entries`):** Walks directories across `std::thread::scope` workers comparing `(size, mtime_ns, ino, ctime_ns, mode_exec, is_symlink)` against the `DVWSIDX\t2` baseline and triggering targeted `BLAKE3` re-hashing on same-size/same-mtime `racy-stat` candidates without reading untouched files. `diff_workspace()` reads and hashes **only** files flagged dirty.
 
 ---
 
@@ -194,12 +198,14 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 | Method & Path | Required Capability | Description |
 | --- | --- | --- |
 | `GET /v1/health` | None | Readiness probe returning `{ "status": "ok", "version": 1 }` |
-| `POST /v1/cas/has-many` | `Read` | Batched object existence negotiation (`HasManyRequest` -> `present`/`missing`) |
-| `POST /v1/cas/put-batch` | `Write` | Verified `CasStreamFrame` ingestion (`BLAKE3` digest + size checks) |
-| `POST /v1/cas/get-batch` | `Read` | Streaming `CasStreamFrame` object download (`64 KiB` chunks) |
+| `GET /metrics` | `Worker` or `Admin` | Prometheus metrics export (requests, CAS hits, Forge queue/job counts) |
+| `POST /v1/auth/revoke` | `Admin` | Persists capability token revocation into `revoked_tokens` |
+| `POST /v1/cas/has-many` | `Read` | Repo-scoped batched object existence negotiation (`HasManyRequest` -> `present`/`missing`) |
+| `POST /v1/cas/put-batch` | `Write` | Verified `CasStreamFrame` batch ingestion (`BLAKE3` digest + size + `repo_objects` checks) |
+| `POST /v1/cas/get-batch` | `Read` | Repo-isolated streaming `CasStreamFrame` download (`64 KiB` chunks) |
 | `GET /v1/refs/{repo}` | `Read` | Lists all refs in `repo` |
 | `GET /v1/changesets/{repo}/{changeset_id}` | `Read` | Retrieves a `StoredChangeset` |
-| `POST /v1/vcs/commit` | `Write` (per delta) + `Land` (if `update_ref`) | Persists `Changeset`, optionally advances `update_ref` via CAS |
+| `POST /v1/vcs/commit` | `Write` (per server delta) + `Land` (if `update_ref`) | Computes authoritative server deltas, checks symlinks/case-collisions, persists `Changeset` |
 | `POST /v1/vcs/merge` | `Write` + `Land` (if `target_ref`) | Server-side LCA (`find_lca`) + 3-way merge (`MergeResponse::Clean` / `Conflicts`) |
 | `POST /v1/vcs/rebase` | `Write` | Server-side commit stack replay onto `onto` |
 | `POST /v1/vcs/land` | `Land` | Optimistic landing onto `target_ref` with bounded auto-merge CAS retries (`MAX_LAND_RETRIES = 64`) |
@@ -209,6 +215,13 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 | `POST /v1/query/history` | `Read` | First-parent changeset history walk |
 | `POST /v1/query/blame` | `Read` (path-scoped) | Path-level blame lookup via `changeset_paths` index |
 | `POST /v1/query/affected` | `Read` | Changed deltas + `AffectedSubtree` Merkle hashes for CI pruning |
+| `POST /v1/forge/jobs` | `Write` | Submits a `ForgeJobSpec` into the SQLite-backed coordinator queue |
+| `POST /v1/forge/jobs/claim` | `Worker` | Leases queued jobs atomically to an authenticated `dvalin-worker` |
+| `GET /v1/forge/jobs/{job_id}` | `Read` | Inspects queued/running/completed `ForgeJobRecord` state and outcomes |
+| `POST /v1/forge/jobs/{job_id}/heartbeat` | `Worker` | Renews an active worker lease before expiry |
+| `POST /v1/forge/jobs/{job_id}/complete` | `Worker` | Records final `ForgeJobStatus` (`Passed`/`Failed`) and CAS log blobs |
+
+`dvalind` also exposes local operator administration subcommands (`serve`, `tls-init`, `revoke-token`, `import-git`, `mirror-git`).
 
 ---
 
@@ -216,14 +229,14 @@ See [ADR-0001](adr/0001-core-model-and-wire-protocol.md) for the frozen core mod
 
 The Forge replaces external YAML CI runners with VCS-native Merkle scheduling:
 
-1. **Target Graph (`dvalin-forge::graph`):** Parses `[forge]` and `[targets.<name>]` / `[[targets]]` from `dvalin.toml`, validates target names and non-empty commands, detects cycles, precomputes deterministic dependencies-first topological order (`topo_order`), and partitions compiled globs into an `O(depth)` `SourceGlobIndex` (`exact_literals`, `root_bucket`, `prefix_buckets`).
-2. **Merkle Pruning (`dvalin-forge::prune`):** `AffectedPruner` compares two `TreeId`s (`prune_trees` / `prune_snapshots`) skipping identical directory Merkle subtrees in `O(1)`, computes direct glob matches, propagates reverse dependents in a single topological pass, and computes deterministic domain-separated transitive target input digests (`compute_target_digest`).
-3. **Action Cache (`dvalin-forge::action_cache`):** Computes canonical `ActionKey`s over `(target_name, target_merkle, sorted_deps, toolchain_hash, command, filtered_env)` (stripping all non-allowlisted host env vars), persists `ActionResult` metadata under `<cache_dir>/actions/<ab>/<cd>/<key>.json`, stores `stdout`, `stderr`, and output artifact Merkle trees in `CasStore`, and hydrates cached outputs safely back into workspaces.
-4. **Warm CoW Worker Pool (`dvalin-forge::worker`, `dvalin-forge::sandbox`):** `WarmWorkerPool` bounds concurrency with a Tokio `Semaphore`, materializes an ephemeral CoW workspace per `WorkerJob`, runs commands inside `SandboxRunner` (`env_clear()`, process-group timeouts, Linux namespaces/cgroups v2 or macOS isolated subprocesses), persists stdio blobs into CAS, streams `WorkerEvent`s, and always destroys ephemeral workspaces.
+1. **Target Graph & Pluggable Lockfile Analysis (`dvalin-forge::graph`, `dvalin-forge::lockfile`):** Parses `[forge]`, `[forge.lockfiles.*]`, `[env_layers.*]`, and `[targets.<name>]` from `dvalin.toml`, validates target names and DAG acyclicity, and registers `LockfileAnalyzer` plugins (`pnpm` v6/v9 with scoped `overrides`, `npm` v2/v3, `cargo` v3/v4, `uv`, and fail-closed `generic` fallback) per [ADR-0003](adr/0003-lockfile-pruning-and-env-layers.md) and [ADR-0004](adr/0004-cas-batch-writes-and-lockfile-override-scoping.md).
+2. **Merkle & Importer-Scoped Pruning (`dvalin-forge::prune`):** `AffectedPruner` compares two `TreeId`s (`prune_trees_with_blobs` / `prune_snapshots_with_blobs`) skipping identical directory Merkle subtrees in `O(1)`, diffs per-importer lockfile digests rather than global root lockfiles when possible (failing closed on unparseable inputs), propagates reverse dependents topologically, and computes deterministic `compute_target_digest` hashes.
+3. **Trust-Tiered Action Cache & Shared `EnvLayerCache` (`dvalin-forge::action_cache`, `dvalin-forge::env_layer`):** Computes canonical `ActionKey`s over `(target_name, target_merkle, importer_dep_digest, env_layer_keys, target_platform, declared_outputs, toolchain_hash, command, filtered_env)` partitioned across `main/` and `pr/` trust tiers (`PullRequest` jobs may read from `main/` read-only but never write into it). `EnvLayerCache` builds shared dependency trees (`node_modules`, `.venv`) under single-flight locks and hydrates them via Copy-on-Write clones (`OverlayFS`/`clonefile`) with bounded LRU eviction.
+4. **Sandboxed Worker Pool & Coordinator Dispatcher (`dvalin-forge::worker`, `dvalin-forge::dispatcher`, `dvalin-forge::sandbox`):** `WarmWorkerPool` materializes CoW job workspaces, mounts `EnvLayerCache` directories, and executes commands under `SandboxRunner` (`env_clear()`, operator env ceiling intersection, startup host-secret stripping, Linux `unshare` + `pivot_root` + `cgroups v2`, process-group kill). `WorkerDispatcher` + `CoordinatorClient` claim, heartbeat, sync CAS objects, run, and report jobs from `dvalind`.
 5. **Optimistic Landing, Bisect & Compensating Revert (`dvalin-forge::queue`, `dvalin-forge::bisect`):**
    - `OptimisticLandPipeline` gates individual candidates against affected `Fast` targets (`submit_candidate`) and flushes `Heavy` verification in configurable batches (`flush_heavy_batch`, default `batch_size = 10`, `max_flaky_retries = 2`).
-   - Persistent `Heavy` failures trigger `BisectEngine` (`O(log N)` binary search reusing `ActionCache`) to pinpoint the exact culprit commit, followed by `RevertPlan` (`merge_trees(base = culprit.tree_id, ours = batch_head_tree, theirs = culprit.parent_tree)`) to excise the culprit while preserving subsequent clean commits.
-6. **Model-Agnostic Agent Hooks (`dvalin-forge::hooks`):** `HookDispatcher` invokes external conflict-resolution or failure-triage agents via `CliSubprocess` (`SandboxRunner`) or `HttpWebhook` (`reqwest`), validating every proposed patch against `CapabilityScope` and downgrading failures safely to `HookOutcome::Fallback`.
+   - Persistent `Heavy` failures trigger `BisectEngine` (`O(log N)` binary search reusing `ActionCache`) to pinpoint culprit commits and preserve maximal passing prefixes via `RevertPlan` (`merge_trees(base = culprit.tree_id, ours = batch_head_tree, theirs = culprit.parent_tree)`).
+6. **Model-Agnostic Agent Hooks (`dvalin-forge::hooks`):** `HookDispatcher` invokes external conflict-resolution or failure-triage agents via `CliSubprocess` (`DVALIN_HOOK_PAYLOAD_FILE`, ephemeral temp cwd) or SSRF/redirect-hardened `HttpWebhook`, validating every proposed patch against `CapabilityScope` and downgrading failures safely to `HookOutcome::Fallback`.
 
 ---
 

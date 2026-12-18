@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CI: "1"
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install workspace tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-deny,cargo-nextest
+
+      - name: Run full workspace verification gate
+        run: just check
+
+  fuzz-check:
+    name: fuzz-check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Restore Cargo fuzz cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target/fuzz-target
+
+      - name: Check fuzz targets compile cleanly
+        run: cargo check --manifest-path fuzz/Cargo.toml --target-dir target/fuzz-target --locked

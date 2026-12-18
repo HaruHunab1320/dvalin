@@ -20,6 +20,10 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["Dvalin Contributors"]
+repository = "https://github.com/HaruHunab1320/dvalin"
+readme = "README.md"
+keywords = ["vcs", "source-control", "ci", "merkle", "cas"]
+categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal workspace crates

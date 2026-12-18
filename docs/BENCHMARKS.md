@@ -127,7 +127,19 @@ Record this metadata alongside every published measurement:
 
 ---
 
-## 5. Qualitative Baseline Comparison
+## 5. Linux 6.12 (`OverlayFS` + `cgroups v2`) & M7.1 Batched CAS (`0e36dc1` / `1b4ad8a`)
+
+Additional release benchmarks verified after M6:
+
+| Environment | Benchmark Suite | Measured Result |
+| --- | --- | --- |
+| Linux `6.12` (`aarch64` container, `ext4` + `OverlayFS` + `cgroups v2`, `1b4ad8a`) | `cow_workspace` (10k files, `LinuxOverlayFs`) | `materialize()` **`6.27 ms`** (`< 50.0 ms` budget) |
+| Linux `6.12` (`aarch64` container, `1b4ad8a`, `--release`) | `dvalin-sim` (100 agents, 3 rounds, seed 42, 15% conflicts) | **`28.5 merges/sec`** (`10.5 s` total), **`1.00 ms` setup `p95`**, **`124,588` RAM-LRU CAS hits**, `50` conflicts, **`0` lost commits**, `merkle_root_verified: true` |
+| macOS M2 Max (`Darwin 27.2.0 arm64`, APFS, `0e36dc1`) | `git_bridge_roundtrip` `[bench-git-import]` (25 commits x 100 files) | `delta_ms = 96.54 ms`, `full_tree_ms = 115.01 ms` (improved from `2,053.60 ms` / `2,205.43 ms` prior to M7.1 batched CAS writes) |
+
+---
+
+## 6. Qualitative Baseline Comparison
 
 | Operation | Traditional File-Copy VCS & Scripted CI | Dvalin Architecture | Asymptotic Improvement |
 | --- | --- | --- | --- |

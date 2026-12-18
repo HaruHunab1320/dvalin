@@ -48,20 +48,19 @@ Dvalin is designed for self-hosted and local-first operation serving human engin
 ### 1. Authentication & Least-Privilege Capability RBAC
 
 - **Cryptographic Identity & Signed Tokens (`dvalin-server::auth`, `dvalin-proto::v1::auth`):**
-  - Requests to `/v1/...` endpoints (except the unauthenticated `/v1/health` readiness probe) pass through the `VerifiedToken` extractor before JSON request bodies are deserialized (`MAX_REQUEST_BODY_BYTES = 64 MiB`).
+  - Requests to `/v1/...` endpoints (except the unauthenticated `/v1/health` readiness probe; `/metrics` requires `Permission::Worker` or `Permission::Admin`) pass through the `VerifiedToken` extractor before JSON request bodies are deserialized (`MAX_REQUEST_BODY_BYTES = 64 MiB`).
   - Tokens carry a versioned `CapabilityTokenPayload` (`PROTOCOL_VERSION = 1`) signed with `ed25519-dalek` over `serde_json::to_vec(&payload)` and verified via `VerifyingKey::verify_strict`.
   - `AuthVerifier::verify_token_at` enforces:
-    - `token.version == 1`
-    - non-empty `token_id`
-    - valid time window (`expires_at_ms >= issued_at_ms` and `now_ms <= expires_at_ms`)
+    - `token.version == 1`, non-empty `token_id`, and fail-closed `checked_epoch_ms`
+    - valid time window (`issued_at_ms`, optional `not_before_ms`, `expires_at_ms >= issued_at_ms`, `now_ms <= expires_at_ms`)
+    - revocation checks against SQLite `revoked_tokens` (`POST /v1/auth/revoke` and `dvalind revoke-token`)
+    - optional Ed25519 Proof-of-Possession (`PoP`) request headers (`x-dvalin-pop-*`) preventing bearer replay
     - signature verification against registered unbound `trusted_issuers` or issuer-bound `bound_issuers` keys.
-- **Repository, Permission, and Path-Prefix Scoping (`dvalin-core::capability`):**
+- **Repository, Permission, Tenant & Author Scoping (`dvalin-core::capability`, `dvalin-server::vcs`, `dvalin-store`):**
   - `CapabilityScope` binds every token to a single `RepoId`, a set of `Permission` variants (`Read`, `Write`, `Land`, `Worker`, `Admin`), and optional `path_prefixes: Vec<CanonicalPath>`.
-  - `CapabilityScope::allows(repo, permission, path)` enforces:
-    1. Exact repository match (`self.repo == repo`). Even `Permission::Admin` never crosses repository boundaries.
-    2. Explicit permission check (or `Permission::Admin` within the bound repository).
-    3. Segment-aware prefix matching via `CanonicalPath::starts_with_prefix` (for example, prefix `crates/dvalin-cas` allows `crates/dvalin-cas/src/lib.rs` and rejects `crates/dvalin-cas2/src/lib.rs`).
-    4. Path-level enforcement on `/v1/vcs/commit` (per `PathDelta`), `/v1/query/read`, `/v1/query/blame`, `/v1/query/tree`, and `/v1/query/diff`.
+  - `CapabilityScope::allows(repo, permission, path)` enforces exact `repo` equality, explicit permission matching, and segment-aware prefix checks (`CanonicalPath::starts_with_prefix`).
+  - `SQLite` `repo_objects` isolates per-repo CAS ownership (`repo_owns_objects` enforced on `/v1/cas/has-many`, `/v1/cas/get-batch`, and `/v1/vcs/commit`).
+  - `POST /v1/vcs/commit` ignores untrusted client `deltas`, computes `server_deltas` authoritatively via `diff_trees`, verifies leaf `BlobId`s exist, and requires `req.author == token.subject` unless `Permission::Admin` is held.
 - **Append-Only Audit Trail (`dvalin-server::audit`, `dvalin-store`):**
   - Every authorized read/mutation and every authentication/authorization failure persists a timestamped `AuditEvent` row in the `SQLite` `audit_log` table.
   - `401 Unauthorized` rejections log `auth.unauthenticated` (missing/malformed `Authorization` header, expired token, untrusted issuer, or invalid signature); `403 Forbidden` rejections log `auth.denied` with route, token ID, claimed/target repo, permission, and path.
@@ -71,10 +70,10 @@ Dvalin is designed for self-hosted and local-first operation serving human engin
 
 ### 2. Transport & Supply-Chain Security
 
-- **Pure-Rust TLS (`dvalin-server::tls`, `dvalin-cli::client`):**
-  - `dvalind` serves HTTP/2 and HTTP/1.1 (`ALPN ["h2", "http/1.1"]`) over `tokio-rustls` backed by `rustls` (`ring` crypto provider).
-  - `dvalind tls-init` generates local X.509 certificates and PKCS#8 private keys using `rcgen`. `dvalind serve` enables TLS by default (auto-generating an ephemeral localhost self-signed cert when `--tls-cert`/`--tls-key` are omitted unless `--insecure-http` is explicitly supplied for loopback development).
-  - `DvalinClient` uses `reqwest` with `rustls-tls-native-roots` and supports pinning custom CA certificates via `--ca-cert` / `DVALIN_CA_CERT`.
+- **Pure-Rust TLS & mTLS (`dvalin-server::tls`, `dvalin-cli::client`):**
+  - `dvalind` serves HTTP/2 and HTTP/1.1 (`ALPN ["h2", "http/1.1"]`) over `tokio-rustls` backed by `rustls` (`ring` crypto provider), with connection semaphore bounds, TLS/HTTP2 timeouts, transient accept backoff, and optional client-certificate mutual TLS (`--tls-client-ca`).
+  - `dvalind tls-init` writes key material with `0o600` permissions; `dvalind serve` rejects non-loopback `--insecure-http` and partial TLS configurations fail-closed.
+  - `DvalinClient` uses `reqwest` with `rustls-tls-native-roots`, `.no_proxy()` on loopback addresses, `--ca-cert` / `DVALIN_CA_CERT` pinning, and redacted token `Debug` formatting.
   - `S3ColdStore` signs cold-tier object requests using pure-Rust AWS SigV4 (`sha2` + `hmac`) over `rustls`.
 - **Banned C TLS/Crypto & Registry Policy (`deny.toml`):**
   - `cargo deny check` (gated in `just check`) explicitly bans `openssl-sys`, `openssl`, and `native-tls`, rejects yanked crates, wildcards, unknown registries, and unknown Git sources, and enforces permissive OSI-approved licenses.
@@ -102,28 +101,28 @@ Dvalin is designed for self-hosted and local-first operation serving human engin
   - Validated both at construction (`CanonicalPath::parse`) and during `serde::Deserialize` so untrusted JSON/wire payloads cannot smuggle invalid paths past API boundaries.
   - Enforces UTF-8, `/` separators, total path length `1..=4096` bytes, segment length `1..=255` bytes, and rejects empty strings, leading/trailing `/`, `//`, `.`, `..`, `\`, NUL (`\0`), and ASCII control bytes (`0x00..=0x1F`, `0x7F`).
   - `case_folded_key()` enables detection of case-collision ambiguities on case-insensitive host filesystems (such as macOS APFS).
-- **Symlink Escape Prevention (`validate_symlink_target`):**
-  - Enforced during CAS tree projection (`dvalin-workspace::projection`), CLI commit (`dvalin-cli::commands`), and Forge Action Cache collection/hydration (`dvalin-forge::action_cache`).
-  - Rejects empty targets, `> 4096` bytes, segments `> 255` bytes, NUL/control bytes, absolute `/` or `\` paths, Windows drive prefixes (`C:`), and relative `..` traversals whose depth drops below the repository/workspace root.
+- **Symlink Chain & Case-Collision Prevention (`validate_symlink_chains`, `validate_tree_case_collisions`):**
+  - Enforced during CAS tree projection (`dvalin-workspace::projection`), server commit (`dvalin-server::vcs`), CLI commit (`dvalin-cli::commands`), Forge `ActionCache` collection/hydration (`dvalin-forge::action_cache`), and `EnvLayerCache` (`validate_dir_symlink_containment`).
+  - Rejects escaping symlinks, multi-hop symlink chain escapes (`MAX_SYMLINK_HOPS = 32`), symlink cycles, and Unicode `case_folded_key()` collisions before writing to disk.
 - **Symlink-Safe Scans & Artifact Hydration:**
-  - `dvalin-workspace::status` uses `fs::symlink_metadata` (`lstat` / `AT_SYMLINK_NOFOLLOW` semantics) so workspace symlinks are never dereferenced during dirty scanning.
+  - `dvalin-workspace::status` uses `fs::symlink_metadata` (`lstat` / `AT_SYMLINK_NOFOLLOW` semantics), `DVWSIDX\t2` `(ino, ctime_ns, mode_exec, blob_id)` + racy-stat `BLAKE3` re-hashing, `OverlayFS` opaque xattrs, and confines `destination_hint` inside `workspaces_root`.
   - `ActionCache::record_execution` rejects traversal patterns in `declared_outputs`, rejects intermediate symlink directories via `fs::symlink_metadata`, walks output directories with `WalkDir::follow_links(false)`, and validates recorded symlinks.
   - `ActionCache::hydrate_artifacts` walks every ancestor directory via `ensure_safe_dir_tree` using `fs::symlink_metadata` to abort on pre-existing symlinked directories, verifies CAS blob sizes against `TreeEntry` metadata, stages outputs via `OpenOptions::create_new(true)` (`O_EXCL | O_CREAT`), and publishes atomically with `fs::rename` so pre-existing leaf symlinks are replaced rather than followed.
-- **Tree DAG Cycle & Depth Guards:**
-  - `ProjectionCache`, `ActionCache`, `BisectEngine`, and `dvalin-server` track active ancestor `TreeId` sets and enforce depth limits (`MAX_TREE_DEPTH = 256` on projection/hydration) to reject cyclic or pathological Merkle DAGs.
+- **Merkle DAG & Request DoS Caps:**
+  - `ProjectionCache`, `ActionCache`, `BisectEngine`, and `dvalin-server` enforce `MAX_MERKLE_WALK_DEPTH = 256`, `MAX_MERKLE_WALK_NODES = 500_000`, `MAX_MERKLE_WALK_ENTRIES = 1_000_000`, bounded `zstd` `Decoder::take(max_decompressed_bytes)`, and explicit request caps (`MAX_HAS_MANY_IDS`, `MAX_GET_BATCH_IDS`, `MAX_PUT_BATCH_OBJECTS`, `MAX_READ_FILE_BYTES`, `MAX_LOG_LIMIT`, `MAX_BLAME_LIMIT`, `MAX_LCA_DEPTH`, `MAX_REBASE_COMMITS`).
 
 ### 5. CI Sandbox Isolation & AI Agent Hook Containment
 
-- **Sandboxed Command Execution (`dvalin-forge::sandbox`):**
-  - `SandboxRunner` executes target commands and CLI agent hooks via `Command::env_clear()`, binding `stdin` to `Stdio::null()` and populating only keys explicitly named in `env_allowlist` or `extra_env` (rejecting keys containing `=` or `\0`).
-  - Subprocesses run in an isolated Unix process group (`process_group(0)`) with `kill_on_drop(true)`. On timeout (`DEFAULT_SANDBOX_TIMEOUT = 60s`) or cooperative `CancelToken`, `terminate_and_reap` signals `SIGKILL` to `-<pgid>` and reaps the child.
-  - Captured `stdout` and `stderr` are bounded (`DEFAULT_MAX_OUTPUT_BYTES = 16 MiB` for builds, `max_response_bytes + 1` for CLI hooks) while draining excess pipe data cleanly to `EOF`.
-  - On Linux, `SandboxIsolation::LinuxNamespaceCgroup` wraps executions in unprivileged namespaces (`unshare --user --map-root-user --pid --fork --ipc --uts`) and applies `cgroups v2` `memory.max` / `cpu.max` limits when permitted by the host, falling back cleanly to `HostProcess` (`env_clear()` + `process_group(0)`) when unprivileged. On macOS, `MacOsIsolatedSubprocess` isolates subprocesses with cleared environments and process groups.
+- **Sandboxed Command Execution & Worker OS Isolation (`dvalin-forge::sandbox`, `dvalin-forge::worker`, `deploy/`):**
+  - `SandboxRunner` executes target commands and CLI agent hooks via `Command::env_clear()`, binding `stdin` to `Stdio::null()` and intersecting allowed keys strictly against `DEFAULT_OPERATOR_ENV_CEILING` (`dvalin-worker` also strips ambient `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `DVALIN_TOKEN`, `*SECRET*`, `*PASSWORD*`, `*PRIVATE_KEY*`, and `*API_KEY*` variables at startup).
+  - Subprocesses run in an isolated Unix process group (`process_group(0)`) with `kill_on_drop(true)`. On timeout (`DEFAULT_SANDBOX_TIMEOUT = 60s`) or cooperative `CancelToken`, `terminate_and_reap` signals `kill -s KILL -- -<pgid>` (guarding `pgid <= 1` for `procps-ng` compatibility) and reaps the child.
+  - On Linux, `SandboxRunner` wraps executions via `unshare --net --mount --mount-proc --kill-child`, `pivot_root`, `umount -l /.old_root`, `unset PWD OLDPWD`, and `cgroups v2` attachment (`attach_linux_cgroup`, `memory.max` / `cpu.max`), failing closed when `require_isolation = true`. Production systemd units isolate `dvalin-worker` under `dvalin-worker:dvalin-worker` with `InaccessiblePaths=/var/lib/dvalin /etc/dvalin/keys /etc/dvalin/tls`.
+- **Trust-Tiered Cache Partitioning (`dvalin-forge::action_cache`, `dvalin-forge::env_layer`):**
+  - `ActionCache` and `EnvLayerCache` partition storage into `main/` (`CacheTrustTier::Main`) and `pr/` (`CacheTrustTier::PullRequest`). Pull-request jobs may read from `main/` read-only on exact key match (`env_layer_key` + `importer_dep_digest` + `target_os/arch/abi` + `declared_outputs`) but can never write into or poison `main/`.
 - **Hardened Agent Hook Dispatch (`dvalin-forge::hooks`):**
-  - `HookDispatcher` decouples Forge conflict resolution and failure triage from any specific AI provider using versioned (`HOOK_SCHEMA_VERSION = 1`) JSON contracts.
-  - **CLI Subprocess Hooks (`HookTransport::CliSubprocess`):** Execute inside `SandboxRunner` with `env_clear()` and `Stdio::null()`. Payloads are written to a unique `create_new(true)` `0o600` temp file (inside an `0o700` ephemeral directory when `working_dir` is unset), exposed via `DVALIN_HOOK_PAYLOAD_FILE` and `{payload_file}`, and deleted immediately by RAII `TempPayloadGuard` on drop.
-  - **HTTP Webhook Hooks (`HookTransport::HttpWebhook`):** Validate `http://`/`https://` URLs, enforce per-attempt timeouts (`DEFAULT_HOOK_TIMEOUT = 30s`), enforce bounded retries (`DEFAULT_HOOK_MAX_RETRIES = 2`), and enforce bounded streaming reads (`DEFAULT_MAX_HOOK_RESPONSE_BYTES = 1 MiB`) checking both `Content-Length` and incremental chunk totals.
-  - **Least-Privilege Patch Gating & Fail-Safe Downgrade:** `validate_conflict_response` and `validate_triage_response` enforce `schema_version == 1`, reject empty or duplicate patches, validate `CanonicalPath` on every patch, require `Permission::Write` (or `Admin`) on `repo_id` and path prefix in `payload.capability_scope`, and (under `strict_capability_check = true`) require conflict-resolution patches to target `conflicted_paths` unless explicitly listed in `capability_scope.path_prefixes`. Timeouts, oversized responses, malformed JSON, or capability violations never apply partial edits and instead downgrade cleanly to `HookOutcome::Fallback` (`Reject` for conflicts, `Escalate` for triage).
+  - `HookDispatcher` executes `CliSubprocess` hooks inside `SandboxRunner` in an ephemeral temp directory, passes payloads via `DVALIN_HOOK_PAYLOAD_FILE` (`0o600` temp file with RAII cleanup, rejecting `{payload_file}` CLI argument interpolation), and enforces capability patch scoping.
+  - `HttpWebhook` hooks require HTTPS by default, disable HTTP redirects (`.redirect(Policy::none())`) and ambient proxies (`.no_proxy()`), pin DNS and block private/loopback/IMDS/ULA IP ranges against SSRF, redact HTTP error response bodies, and cap retries (`5`) and payloads (`4 MiB`).
+  - Timeouts, oversized responses, malformed JSON, or capability violations never apply partial edits and downgrade cleanly to `HookOutcome::Fallback`.
 
 ---
 
@@ -132,4 +131,4 @@ Dvalin is designed for self-hosted and local-first operation serving human engin
 Security and boundary invariants are continuously tested via:
 
 - `just check`: formatting (`cargo fmt --check`), zero-warning `clippy --pedantic` + `unsafe_code = "forbid"`, supply-chain & license policy (`cargo deny check`), unit/integration/property tests (`cargo nextest run --workspace`), doc-tests, and `tests/architecture_dag.rs`.
-- Fuzz targets under `fuzz/` (`fuzz_canonical_path`, `fuzz_tree_decode`, `fuzz_merge_lines`).
+- Fuzz targets under `fuzz/` (`fuzz_canonical_path`, `fuzz_tree_decode`, `fuzz_merge_lines`, `fuzz_lockfile_analyzers`).

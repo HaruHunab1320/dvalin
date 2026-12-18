@@ -1,0 +1,35 @@
+name: Feature Request / RFC
+description: Propose a new capability, lockfile analyzer, or architectural change
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow bottleneck or missing capability does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Outline the API, CLI, or `dvalin.toml` changes. Note whether an ADR is required under `docs/adr/`.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary crate(s)
+      multiple: true
+      options:
+        - dvalin-core
+        - dvalin-proto
+        - dvalin-cas
+        - dvalin-store
+        - dvalin-workspace
+        - dvalin-server
+        - dvalin-cli
+        - dvalin-forge
+        - dvalin-git-bridge
+        - dvalin-sim
