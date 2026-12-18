@@ -917,10 +917,16 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
         "[bench-10k] materialize() elapsed = {mat_ms:.2} ms (backend={:?})",
         handle.backend
     );
-    let mat_budget_ms = match handle.backend {
-        WorkspaceBackendKind::LinuxOverlayFs => 50.0,
-        WorkspaceBackendKind::MacOsClonefile | WorkspaceBackendKind::LinuxFiclone => 150.0,
-        WorkspaceBackendKind::FallbackCopy => 300.0,
+    let relaxed_env = cfg!(debug_assertions) || std::env::var_os("CI").is_some();
+    let mat_budget_ms = match (relaxed_env, handle.backend) {
+        (false, WorkspaceBackendKind::LinuxOverlayFs) => 50.0,
+        (false, WorkspaceBackendKind::MacOsClonefile | WorkspaceBackendKind::LinuxFiclone) => 150.0,
+        (false, WorkspaceBackendKind::FallbackCopy) => 300.0,
+        (true, WorkspaceBackendKind::LinuxOverlayFs) => 250.0,
+        (true, WorkspaceBackendKind::MacOsClonefile | WorkspaceBackendKind::LinuxFiclone) => {
+            1_000.0
+        }
+        (true, WorkspaceBackendKind::FallbackCopy) => 3_000.0,
     };
     assert!(
         mat_ms < mat_budget_ms,
@@ -937,10 +943,11 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
         "[bench-10k] cold_clean_status() elapsed = {cold_ms:.2} ms (backend={:?})",
         handle.backend
     );
-    let cold_budget_ms = if handle.backend == WorkspaceBackendKind::LinuxOverlayFs {
-        20.0
-    } else {
-        100.0
+    let cold_budget_ms = match (relaxed_env, handle.backend) {
+        (false, WorkspaceBackendKind::LinuxOverlayFs) => 20.0,
+        (false, _) => 100.0,
+        (true, WorkspaceBackendKind::LinuxOverlayFs) => 150.0,
+        (true, _) => 750.0,
     };
     assert!(
         cold_ms < cold_budget_ms,
@@ -968,9 +975,10 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
         "[bench-10k] post_edit_status() elapsed = {status_ms:.2} ms (dirty_count={})",
         status.dirty.len()
     );
+    let post_edit_budget_ms = if relaxed_env { 250.0 } else { 20.0 };
     assert!(
-        status_ms < 20.0,
-        "post_edit_status() on 10k-file workspace took {status_ms:.2} ms (limit: 20 ms)"
+        status_ms < post_edit_budget_ms,
+        "post_edit_status() on 10k-file workspace took {status_ms:.2} ms (limit: {post_edit_budget_ms:.1} ms)"
     );
 
     let expected: Vec<DirtyEntry> = edited_rel_paths
