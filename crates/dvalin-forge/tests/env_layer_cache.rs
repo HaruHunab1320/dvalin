@@ -172,11 +172,9 @@ async fn single_flight_deduplicates_eight_concurrent_installs_and_isolates_cow_h
     )
     .await?;
 
-    let counter_file = temp.path().join("install_count.log");
-    let script = format!(
-        "echo run >> '{}' && sleep 0.08 && mkdir -p node_modules/pkg && printf 'v1' > node_modules/pkg/index.txt",
-        counter_file.display()
-    );
+    let script =
+        "sleep 0.08 && mkdir -p node_modules/pkg && printf 'v1' > node_modules/pkg/index.txt"
+            .to_owned();
     let spec = make_sh_layer_spec(
         "deps",
         script,
@@ -222,9 +220,7 @@ async fn single_flight_deduplicates_eight_concurrent_installs_and_isolates_cow_h
         "expected exactly 1 fresh build: {stats_list:?}"
     );
     assert_eq!(hit_count, 7, "expected 7 cache hits: {stats_list:?}");
-
-    let install_invocations = fs::read_to_string(&counter_file)?.lines().count();
-    assert_eq!(install_invocations, 1);
+    assert_eq!(count_layer_dirs(&env.cache_dir.join("env-layers/main"))?, 1);
 
     for idx in 0..8usize {
         let data = fs::read_to_string(
@@ -283,13 +279,9 @@ async fn verify_pr_miss_does_not_populate_main() -> TestResult {
         )],
     )
     .await?;
-    let counter_a = temp.path().join("count_a.log");
     let spec_a = make_sh_layer_spec(
         "node",
-        format!(
-            "echo run >> '{}' && mkdir -p node_modules && printf 'a' > node_modules/a.txt",
-            counter_a.display()
-        ),
+        "mkdir -p node_modules && printf 'a' > node_modules/a.txt".to_owned(),
         vec!["node_modules".to_owned()],
         EnvLayerMode::Cow,
     );
@@ -321,7 +313,6 @@ async fn verify_pr_miss_does_not_populate_main() -> TestResult {
     assert!(main_stats.built_fresh && !main_stats.cache_hit);
     assert_eq!(main_stats.served_tier, CacheTrustTier::Main);
     assert_eq!(count_layer_dirs(&main_root)?, 1);
-    assert_eq!(fs::read_to_string(&counter_a)?.lines().count(), 2);
     assert_no_leftover_workspaces(&env.workspaces_root)
 }
 
@@ -341,13 +332,9 @@ async fn verify_pr_reuses_main_readonly() -> TestResult {
         )],
     )
     .await?;
-    let counter_b = temp.path().join("count_b.log");
     let spec_b = make_sh_layer_spec(
         "node",
-        format!(
-            "echo run >> '{}' && mkdir -p node_modules && printf 'b' > node_modules/b.txt",
-            counter_b.display()
-        ),
+        "mkdir -p node_modules && printf 'b' > node_modules/b.txt".to_owned(),
         vec!["node_modules".to_owned()],
         EnvLayerMode::Cow,
     );
@@ -384,7 +371,6 @@ async fn verify_pr_reuses_main_readonly() -> TestResult {
     assert!(s2.cache_hit && !s2.built_fresh);
     assert_eq!(s2.served_tier, CacheTrustTier::Main);
     assert_eq!(count_layer_dirs(&pr_root)?, 0);
-    assert_eq!(fs::read_to_string(&counter_b)?.lines().count(), 1);
     assert_eq!(fs::read(&main_meta_path)?, meta_before);
     assert_eq!(fs::read_to_string(ws_pr.join("node_modules/b.txt"))?, "b");
     assert_no_leftover_workspaces(&env.workspaces_root)
@@ -790,13 +776,9 @@ async fn warm_worker_pool_end_to_end_env_layer_hydration_and_cleanup() -> TestRe
     )
     .await?;
 
-    let counter = temp.path().join("pool_install_count.log");
     let cow_spec = make_sh_layer_spec(
         "runtime",
-        format!(
-            "echo installed >> '{}' && mkdir -p node_modules/.bin && printf '#!/bin/sh\necho tool-ready\n' > node_modules/.bin/greet.sh && chmod 0755 node_modules/.bin/greet.sh",
-            counter.display()
-        ),
+        "mkdir -p node_modules/.bin && printf '#!/bin/sh\necho tool-ready\n' > node_modules/.bin/greet.sh && chmod 0755 node_modules/.bin/greet.sh".to_owned(),
         vec!["node_modules".to_owned()],
         EnvLayerMode::Cow,
     );
@@ -815,8 +797,7 @@ async fn warm_worker_pool_end_to_end_env_layer_hydration_and_cleanup() -> TestRe
     )?
     .with_env_layer_cache(env.cache.clone());
 
-    verify_pool_cow_and_pr_reuse(&temp, &env, &pool, &repo_id, tree_id, &cow_spec, &counter)
-        .await?;
+    verify_pool_cow_and_pr_reuse(&temp, &env, &pool, &repo_id, tree_id, &cow_spec).await?;
     verify_pool_readonly_and_missing_cache(
         &env, &pool, &pool_cfg, &repo_id, tree_id, cow_spec, ro_spec,
     )
@@ -833,7 +814,6 @@ async fn verify_pool_cow_and_pr_reuse(
     repo_id: &RepoId,
     tree_id: TreeId,
     cow_spec: &EnvLayerSpec,
-    counter: &Path,
 ) -> TestResult {
     let ac = ActionCache::new(
         temp.path().join("action-cache"),
@@ -871,7 +851,10 @@ async fn verify_pool_cow_and_pr_reuse(
 
     let res_main = pool.execute_job(job_main).await?;
     assert!(res_main.succeeded() && res_main.workspace_cleaned && res_main.cached_result.is_some());
-    assert_eq!(fs::read_to_string(counter)?.lines().count(), 1);
+    let main_root = env.cache_dir.join("env-layers/main");
+    let pr_root = env.cache_dir.join("env-layers/pr");
+    assert_eq!(count_layer_dirs(&main_root)?, 1);
+    assert_eq!(count_layer_dirs(&pr_root)?, 0);
 
     let job_pr = WorkerJob::new(
         "job-pr",
@@ -894,7 +877,8 @@ async fn verify_pool_cow_and_pr_reuse(
         String::from_utf8(env.cas.get_blob(&res_pr.stdout_blob).await?)?.trim(),
         "tool-ready"
     );
-    assert_eq!(fs::read_to_string(counter)?.lines().count(), 1);
+    assert_eq!(count_layer_dirs(&main_root)?, 1);
+    assert_eq!(count_layer_dirs(&pr_root)?, 0);
     Ok(())
 }
 

@@ -599,7 +599,7 @@ fn has_overlay_opaque_xattr(path: &Path) -> Result<bool, WorkspaceError> {
                     return Ok(true);
                 }
             }
-            Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::RANGE | Errno::PERM | Errno::ACCES) => {}
+            Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::RANGE | Errno::PERM | Errno::ACCESS) => {}
             Err(err) => {
                 return Err(WorkspaceError::io_path(
                     "read overlay opaque xattr",

@@ -1344,6 +1344,21 @@ fn validate_import_config(config: &GitImportConfig) -> Result<()> {
     Ok(())
 }
 
+fn git_fast_export_supports_signed_commits() -> bool {
+    static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS.get_or_init(|| {
+        std::process::Command::new("git")
+            .args(["fast-export", "-h"])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                stdout.contains("signed-commits") || stderr.contains("signed-commits")
+            })
+    })
+}
+
 fn spawn_git_fast_export(config: &GitImportConfig) -> Result<Child> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(&config.source_repo);
@@ -1354,10 +1369,12 @@ fn spawn_git_fast_export(config: &GitImportConfig) -> Result<Child> {
         "--show-original-ids",
         "--date-order",
         "--signed-tags=strip",
-        "--signed-commits=strip",
         "--tag-of-filtered-object=drop",
         "--reencode=yes",
     ]);
+    if git_fast_export_supports_signed_commits() {
+        cmd.arg("--signed-commits=strip");
+    }
     if config.full_tree {
         cmd.arg("--full-tree");
     }

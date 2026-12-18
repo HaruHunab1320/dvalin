@@ -852,7 +852,16 @@ async fn detects_file_dir_replacement_symlink_edits_and_platform_overlay_policy(
         .materialize(make_request("ws-ovl", root_tree, Vec::new())?, &cas)
         .await;
     #[cfg(target_os = "linux")]
-    assert!(ovl_res.is_ok());
+    {
+        let ovl_handle = ovl_res?;
+        assert!(matches!(
+            ovl_handle.backend,
+            WorkspaceBackendKind::LinuxOverlayFs
+                | WorkspaceBackendKind::LinuxFiclone
+                | WorkspaceBackendKind::FallbackCopy
+        ));
+        ovl_provider.destroy(&ovl_handle.workspace_id).await?;
+    }
     #[cfg(not(target_os = "linux"))]
     assert!(matches!(ovl_res, Err(DvalinError::Workspace(_))));
 
@@ -975,6 +984,79 @@ async fn benchmark_10000_files_materialize_and_status() -> TestResult {
         .collect::<CoreResult<Vec<_>>>()?;
     assert_eq!(status.dirty, expected);
 
+    let _ = provider.destroy(&handle.workspace_id).await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn benchmark_10000_files_linux_overlayfs() -> TestResult {
+    let temp = TempDir::new()?;
+    let cas = MemoryCasStore::default();
+    let root_tree_id = build_10k_benchmark_tree(&cas).await?;
+
+    let provider = LocalWorkspaceProvider::new(
+        LocalWorkspaceConfig::new(temp.path().join("cache"), temp.path().join("workspaces"))
+            .with_backend_preference(CowBackendPreference::LinuxOverlayFs),
+    );
+    let (_proj_dir, manifest) = provider
+        .projection_cache()
+        .ensure_projected(&root_tree_id, &cas)
+        .await?;
+    assert_eq!(manifest.len(), 10_000);
+
+    let req = make_request("bench-10k-ovl", root_tree_id, Vec::new())?;
+    let mat_start = Instant::now();
+    let handle = provider.materialize(req, &cas).await?;
+    let mat_ms = mat_start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[bench-10k-ovl] materialize() elapsed = {mat_ms:.2} ms (backend={:?})",
+        handle.backend
+    );
+
+    if handle.backend == WorkspaceBackendKind::LinuxOverlayFs {
+        assert!(
+            mat_ms < 50.0,
+            "LinuxOverlayFs materialize() on 10k-file tree took {mat_ms:.2} ms (limit: 50.0 ms)"
+        );
+
+        let cold_start = Instant::now();
+        let cold_status = provider.status(&handle, &cas).await?;
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold_status.dirty, []);
+        println!("[bench-10k-ovl] cold_clean_status() elapsed = {cold_ms:.2} ms");
+        assert!(
+            cold_ms < 20.0,
+            "LinuxOverlayFs cold_clean_status() took {cold_ms:.2} ms (limit: 20.0 ms)"
+        );
+
+        let ws_root = Path::new(&handle.root_path);
+        for rel in [
+            "dir_003/file_017.txt",
+            "dir_024/file_088.txt",
+            "dir_050/file_000.txt",
+            "dir_077/file_042.txt",
+            "dir_099/file_099.txt",
+        ] {
+            let p = ws_root.join(rel);
+            fs::write(&p, format!("edited::{rel}::overlay"))?;
+        }
+
+        let status_start = Instant::now();
+        let status = provider.status(&handle, &cas).await?;
+        let status_ms = status_start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[bench-10k-ovl] post_edit_status() elapsed = {status_ms:.2} ms (dirty_count={})",
+            status.dirty.len()
+        );
+        assert_eq!(status.dirty.len(), 5);
+        assert!(
+            status_ms < 20.0,
+            "LinuxOverlayFs post_edit_status() took {status_ms:.2} ms (limit: 20.0 ms)"
+        );
+    }
+
+    provider.destroy(&handle.workspace_id).await?;
     Ok(())
 }
 

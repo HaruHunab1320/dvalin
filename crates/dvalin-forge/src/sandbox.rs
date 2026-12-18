@@ -513,7 +513,7 @@ impl SandboxRunner {
         validate_command_spec(spec)?;
         let sanitized_env = build_sanitized_env(&spec.config)?;
 
-        let (mut cmd, isolation_used, _linux_cgroup) =
+        let (mut cmd, isolation_used, linux_cgroup) =
             prepare_platform_command(spec, &sanitized_env)?;
 
         if job_cancel.is_some_and(CancelToken::is_cancelled)
@@ -539,7 +539,7 @@ impl SandboxRunner {
 
         #[cfg(target_os = "linux")]
         let isolation_used = match attach_linux_cgroup(
-            _linux_cgroup.as_ref(),
+            linux_cgroup.as_ref(),
             child_pid,
             isolation_used,
             spec.config.require_isolation,
@@ -550,6 +550,8 @@ impl SandboxRunner {
                 return Err(err);
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        let _ = &linux_cgroup;
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -664,11 +666,16 @@ async fn terminate_and_reap(child: &mut Child, child_pid: Option<u32>) -> Option
 
 #[cfg(unix)]
 async fn kill_process_group_best_effort(pgid: u32) {
+    if pgid <= 1 {
+        return;
+    }
     let pgid_arg = format!("-{pgid}");
     for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
         if std::path::Path::new(kill_bin).is_file() {
+            // Pass `--` before `-<pgid>`: procps-ng `kill` otherwise parses `-1234` as `-1`
+            // (`kill(-1, SIGKILL)`), killing every process owned by the current user.
             let _ = Command::new(kill_bin)
-                .args(["-KILL", &pgid_arg])
+                .args(["-s", "KILL", "--", &pgid_arg])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -957,6 +964,7 @@ fn build_linux_unshare_args(
              \"{umount_bin}\" -l \"/.old_root\"\n\
              \"{rmdir_bin}\" \"/.old_root\"\n\
              \"{mount_bin}\" -o remount,ro / 2>/dev/null || true\n\
+             unset PWD OLDPWD\n\
              exec \"$@\""
         );
         wrapped.push("/bin/sh".to_owned());
