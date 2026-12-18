@@ -1,4 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0891b2"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">D</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Dvalin Dwarven Forge Crest">
+  <defs>
+    <linearGradient id="obsidian" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#18202c"/>
+      <stop offset="100%" stop-color="#0b0f15"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="55%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#obsidian)"/>
+  <!-- Outer octagonal dwarven vault bezel -->
+  <polygon points="21,6 43,6 58,21 58,43 43,58 21,58 6,43 6,21"
+           fill="none" stroke="url(#amber)" stroke-width="2.4" stroke-linejoin="miter"/>
+  <polygon points="23,10 41,10 54,23 54,41 41,54 23,54 10,41 10,23"
+           fill="#111822" stroke="#334155" stroke-width="1.2"/>
+  <!-- Stylized geometric runic 'D' + vault anvil + Merkle root spine -->
+  <path d="M21 17 H34 L45 26 V38 L34 47 H21 Z M26.5 22.5 V41.5 H32.2 L39.2 35.8 V28.2 L32.2 22.5 Z"
+        fill="url(#amber)" fill-rule="evenodd"/>
+  <!-- Forged Merkle branch nodes inside vault -->
+  <path d="M26.5 32 H33 M33 32 L36.5 27.5 M33 32 L36.5 36.5"
+        stroke="#fef3c7" stroke-width="1.7" stroke-linecap="round"/>
+  <circle cx="33" cy="32" r="2" fill="#fef3c7"/>
+  <circle cx="37" cy="27.5" r="1.6" fill="#fbbf24"/>
+  <circle cx="37" cy="36.5" r="1.6" fill="#fbbf24"/>
 </svg>

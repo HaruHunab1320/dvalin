@@ -1,11 +1,18 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Dvalin icon">
+<div align="center">
+
+<img src="assets/dvalin-logo.png" width="148" alt="Dvalin Dwarven Forge Emblem">
 
 # Dvalin
 
+**Server-first source control, instant CoW workspaces, and VCS-native Merkle CI in pure Rust.**
+
 [![CI](https://github.com/HaruHunab1320/dvalin/actions/workflows/ci.yml/badge.svg)](https://github.com/HaruHunab1320/dvalin/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](rust-toolchain.toml)
-[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](Cargo.toml)
+[![Release v0.1.0](https://img.shields.io/badge/release-v0.1.0-d97706?style=flat-square)](CHANGELOG.md)
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-dea584?style=flat-square&logo=rust&logoColor=white)](rust-toolchain.toml)
+[![100% Safe Rust](https://img.shields.io/badge/100%25%20Safe%20Rust-zero%20unsafe-2ea043?style=flat-square)](SECURITY.md)
+[![License: MIT / Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-3b82f6?style=flat-square)](LICENSE-MIT)
+
+</div>
 
 **Dvalin** is an open-source, server-first source control system, instant Copy-on-Write (CoW) workspace manager, and VCS-native Merkle-cached CI engine (**The Forge**) written in pure Rust (`MIT OR Apache-2.0`).
 

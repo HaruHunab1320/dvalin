@@ -29,6 +29,9 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -49,6 +52,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
       - name: Restore Cargo fuzz cache
         uses: Swatinem/rust-cache@v2
